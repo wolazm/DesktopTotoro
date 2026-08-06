@@ -1,0 +1,33 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+      {
+        "type": "shell",
+        "label": "Build SFML Totoro",
+        "command": "D:/mingw64/bin/g++.exe",
+        "args": [
+          "-std=c++17",
+          "-g",
+          "main.cpp",
+          "-o",
+          "main.exe",
+          "-I./SFML-3.1.0/include",
+          "-L./SFML-3.1.0/lib",
+          "-static-libgcc",
+          "-static-libstdc++",
+          "-lsfml-graphics",
+          "-lsfml-window",
+          "-lsfml-system",
+          "-lgdi32"
+        ],
+        "options": {
+          "cwd": "${workspaceFolder}"
+        },
+        "problemMatcher": ["$gcc"],
+        "group": {
+          "kind": "build",
+          "isDefault": true
+        }
+      }
+    ]
+  }
