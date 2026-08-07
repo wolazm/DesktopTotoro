@@ -15,6 +15,7 @@
           "-L./SFML-3.1.0/lib",
           "-static-libgcc",
           "-static-libstdc++",
+          "-lsfml-audio",
           "-lsfml-graphics",
           "-lsfml-window",
           "-lsfml-system",
