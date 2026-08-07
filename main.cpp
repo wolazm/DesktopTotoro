@@ -6,21 +6,32 @@
 #include <vector>
 #include <string>
 #include <optional>
+#include <cmath>
+#include <cstdint>
 
 // ============================================================================
 // Application Configuration Parameters
 // ============================================================================
 namespace Config {
     const std::string SPRITE_SHEET_PATH = "assets/totoro_idle.png";
-    const std::string AUDIO_PATH        = "assets/studio_ghibli.mp3"; // Updated background music track
-    const sf::Color CHROMA_KEY          = sf::Color(255, 0, 255);     // Magenta transparency mask
+    const std::string AUDIO_PATH        = "assets/studio_ghibli.mp3"; 
+    const sf::Color CHROMA_KEY          = sf::Color(255, 0, 255);     
     
-    constexpr int GRID_COLS             = 4;     // Sprite sheet column count
-    constexpr int GRID_ROWS             = 2;     // Sprite sheet row count
-    constexpr float FRAME_TIME_SEC      = 3.0f;  // Frame animation timer (3 seconds)
-    constexpr float SCALE_FACTOR        = 0.5f;  // Visual scale relative to original resolution (50%)
-    constexpr unsigned int TARGET_FPS   = 60;    // Target framerate cap
+    constexpr int GRID_COLS             = 4;     
+    constexpr int GRID_ROWS             = 2;     
+    constexpr float FRAME_TIME_SEC      = 5.0f;  
+    constexpr float SCALE_FACTOR        = 0.5f;  
+    constexpr unsigned int TARGET_FPS   = 60;    
 }
+
+// ============================================================================
+// Floating Heart Particle Structure
+// ============================================================================
+struct HeartParticle {
+    sf::Vector2f position;
+    float alpha = 255.0f;
+    float scale = 1.0f;
+};
 
 // ============================================================================
 // Platform-Specific Utilities (Windows API)
@@ -108,12 +119,9 @@ public:
             return false;
         }
 
-        // Initialize Audio Stream
         if (m_music.openFromFile(Config::AUDIO_PATH)) {
             m_music.setLooping(true);
             m_hasAudio = true;
-        } else {
-            std::cerr << "[Warning] Could not load audio file: " << Config::AUDIO_PATH << std::endl;
         }
 
         const sf::Vector2u totalSize = rawImage.getSize();
@@ -129,7 +137,6 @@ public:
                         "Totoro Companion", sf::Style::None);
         m_window.setFramerateLimit(Config::TARGET_FPS);
 
-        // Position window at bottom-right corner of desktop work area
         RECT workArea;
         if (SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0)) {
             const int posX = workArea.right - static_cast<int>(windowWidth);
@@ -140,14 +147,18 @@ public:
         applyWin32TransparentStyle(m_window.getNativeHandle(), Config::CHROMA_KEY);
 
         m_sprite.emplace(m_texture);
+        
+        // Set Origin to bottom-center for realistic grounding during squish
+        m_sprite->setOrigin({static_cast<float>(m_frameWidth) / 2.0f, static_cast<float>(m_frameHeight)});
+        m_sprite->setPosition({windowWidth / 2.0f, windowHeight});
         m_sprite->setScale({Config::SCALE_FACTOR, Config::SCALE_FACTOR});
+        
         updateTextureFrame(0);
 
-        // Position Hover Button Overlay Near Top Head Region
+        // UI Setup
         const float centerPointX = windowWidth / 2.0f;
         const float topPointY    = windowHeight * 0.18f;
 
-        // Background Circle
         m_playBg.setRadius(18.0f);
         m_playBg.setOrigin({18.0f, 18.0f});
         m_playBg.setFillColor(sf::Color(0, 0, 0, 160));
@@ -155,7 +166,6 @@ public:
         m_playBg.setOutlineThickness(2.0f);
         m_playBg.setPosition({centerPointX, topPointY});
 
-        // Play Triangle Icon
         m_playIcon.setPointCount(3);
         m_playIcon.setPoint(0, {0.0f, 0.0f});
         m_playIcon.setPoint(1, {0.0f, 14.0f});
@@ -164,7 +174,6 @@ public:
         m_playIcon.setFillColor(sf::Color::White);
         m_playIcon.setPosition({centerPointX, topPointY});
 
-        // Pause Bar Icons
         m_pauseBar1.setSize({4.0f, 14.0f});
         m_pauseBar1.setFillColor(sf::Color::White);
         m_pauseBar1.setOrigin({2.0f, 7.0f});
@@ -175,18 +184,40 @@ public:
         m_pauseBar2.setOrigin({2.0f, 7.0f});
         m_pauseBar2.setPosition({centerPointX + 3.5f, topPointY});
 
+        // Construct Heart Particle Shape
+        m_heartShape.setPointCount(8);
+        m_heartShape.setPoint(0, {0.0f, 4.0f});
+        m_heartShape.setPoint(1, {-4.0f, -2.0f});
+        m_heartShape.setPoint(2, {-8.0f, -2.0f});
+        m_heartShape.setPoint(3, {-10.0f, 2.0f});
+        m_heartShape.setPoint(4, {0.0f, 12.0f});
+        m_heartShape.setPoint(5, {10.0f, 2.0f});
+        m_heartShape.setPoint(6, {8.0f, -2.0f});
+        m_heartShape.setPoint(7, {4.0f, -2.0f});
+        m_heartShape.setFillColor(sf::Color(255, 105, 180));
+
         return true;
     }
 
     void run() {
+        sf::Clock deltaClock;
         while (m_window.isOpen()) {
-            processEvents();
-            updateAnimation();
+            float dt = deltaClock.restart().asSeconds();
+            processEvents(dt);
+            updateAnimation(dt);
             render();
         }
     }
 
 private:
+    void triggerPetEffect(sf::Vector2f clickPos) {
+        // Trigger squish impulse
+        m_squishTimer = 0.25f;
+
+        // Spawn a heart particle at click position
+        m_hearts.push_back({clickPos, 255.0f, 1.2f});
+    }
+
     void toggleMusic() {
         if (!m_hasAudio) return;
 
@@ -197,11 +228,38 @@ private:
         }
     }
 
-    void updateAnimation() {
+    void updateAnimation(float dt) {
+        // Frame animation
         if (m_animClock.getElapsedTime().asSeconds() >= Config::FRAME_TIME_SEC) {
             m_currentFrame = (m_currentFrame + 1) % m_totalFrames;
             updateTextureFrame(m_currentFrame);
             m_animClock.restart();
+        }
+
+        // Handle Squash & Stretch Petting Physics
+        if (m_sprite) {
+            if (m_squishTimer > 0.0f) {
+                m_squishTimer -= dt;
+                float progress = m_squishTimer / 0.25f;
+                
+                float squishY = Config::SCALE_FACTOR * (1.0f - 0.18f * std::sin(progress * 3.14159f));
+                float squishX = Config::SCALE_FACTOR * (1.0f + 0.15f * std::sin(progress * 3.14159f));
+
+                m_sprite->setScale({squishX, squishY});
+            } else {
+                m_sprite->setScale({Config::SCALE_FACTOR, Config::SCALE_FACTOR});
+            }
+        }
+
+        // Update Floating Heart Particles
+        for (auto it = m_hearts.begin(); it != m_hearts.end(); ) {
+            it->position.y -= 50.0f * dt;
+            it->alpha -= 350.0f * dt;
+            if (it->alpha <= 0.0f) {
+                it = m_hearts.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 
@@ -217,7 +275,7 @@ private:
         }
     }
 
-    void processEvents() {
+    void processEvents(float dt) {
         while (const auto event = m_window.pollEvent()) {
             if (const auto* keyPressed = event->getIf<sf::Event::KeyPressed>()) {
                 if (keyPressed->scancode == sf::Keyboard::Scan::Escape) {
@@ -237,12 +295,14 @@ private:
                     sf::Vector2f clickPos(static_cast<float>(mousePressed->position.x), 
                                           static_cast<float>(mousePressed->position.y));
 
-                    // Hit test: Clicked inside play/pause button -> Toggle music
+                    // Clicked Play/Pause button
                     if (m_playBg.getGlobalBounds().contains(clickPos)) {
                         toggleMusic();
                     } 
-                    // Clicked elsewhere on Totoro -> Drag window
+                    // Petted Totoro
                     else {
+                        triggerPetEffect(clickPos);
+
                         HWND hwnd = static_cast<HWND>(m_window.getNativeHandle());
                         ReleaseCapture();
                         SendMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
@@ -258,7 +318,14 @@ private:
             m_window.draw(*m_sprite);
         }
 
-        // Draw hover button overlay when mouse is active inside window
+        // Draw Heart Particles
+        for (const auto& heart : m_hearts) {
+            m_heartShape.setPosition(heart.position);
+            m_heartShape.setFillColor(sf::Color(255, 105, 180, static_cast<std::uint8_t>(heart.alpha)));
+            m_window.draw(m_heartShape);
+        }
+
+        // Draw hover UI
         if (m_isHovered) {
             m_window.draw(m_playBg);
             if (m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
@@ -276,10 +343,15 @@ private:
     sf::Texture                m_texture;
     std::optional<sf::Sprite>  m_sprite;
 
-    // Animation & Audio State
+    // Animation, Petting & Audio State
     sf::Clock                  m_animClock;
     sf::Music                  m_music;
-    bool                       m_hasAudio = false;
+    bool                       m_hasAudio    = false;
+    float                      m_squishTimer = 0.0f;
+
+    // Heart Particle Overlay
+    sf::ConvexShape            m_heartShape;
+    std::vector<HeartParticle> m_hearts;
 
     // Hover UI Overlay Shapes
     sf::CircleShape            m_playBg;
