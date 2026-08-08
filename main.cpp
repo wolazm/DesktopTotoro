@@ -8,22 +8,27 @@
 #include <optional>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <algorithm>
+#include <random>
+
+namespace fs = std::filesystem;
 
 // ============================================================================
 // Application Configuration Parameters
 // ============================================================================
 namespace Config {
-    const std::string SPRITE_SHEET_PATH = "assets/totoro_idle.png";
-    const std::string AUDIO_PATH        = "assets/music/studio_ghibli.mp3"; 
-    const std::string FONT_PATH         = "assets/fonts/arial.ttf";   // Primary font path
-    const std::string FONT_FALLBACK     = "C:\\Windows\\Fonts\\arial.ttf"; // System font fallback
+    const std::string SPRITE_SHEET_PATH = "assets/animations/totoro_idle.png"; // Updated sprite sheet path
+    const std::string MUSIC_DIR         = "assets/music/";            // Folder to scan for track files
+    const std::string SINGLE_AUDIO_FALLBACK = "assets/studio_ghibli.mp3"; // Fallback single track
+    const std::string FONT_PATH         = "assets/fonts/Comfortaa.ttf"; // Primary font path
     const sf::Color CHROMA_KEY          = sf::Color(255, 0, 255);     
     
     constexpr int GRID_COLS             = 4;     
     constexpr int GRID_ROWS             = 2;     
     constexpr float FRAME_TIME_SEC      = 5.0f;  
     constexpr float SCALE_FACTOR        = 0.5f;  
-    constexpr float TOP_PADDING         = 45.0f; // Window padding above Totoro
+    constexpr float TOP_PADDING         = 45.0f; 
     constexpr unsigned int TARGET_FPS   = 60;    
     constexpr float SCROLL_SPEED        = 45.0f; // Marquee text speed (pixels/sec)
 }
@@ -123,14 +128,8 @@ public:
             return false;
         }
 
-        if (m_music.openFromFile(Config::AUDIO_PATH)) {
-            m_music.setLooping(true);
-            m_hasAudio = true;
-        }
-
-        // Extract filename from audio path
-        std::size_t lastSlash = Config::AUDIO_PATH.find_last_of("/\\");
-        m_trackName = (lastSlash != std::string::npos) ? Config::AUDIO_PATH.substr(lastSlash + 1) : Config::AUDIO_PATH;
+        // Build Playlist from assets/music/ directory or single fallback track
+        scanPlaylist();
 
         const sf::Vector2u totalSize = rawImage.getSize();
         m_frameWidth  = totalSize.x / Config::GRID_COLS;
@@ -164,14 +163,18 @@ public:
         
         updateTextureFrame(0);
 
-        // Load Font for Running Track Banner (Font size increased to 18)
-        if (m_font.openFromFile(Config::FONT_PATH) || m_font.openFromFile(Config::FONT_FALLBACK)) {
+        // Load Font for Track Title Marquee Banner
+        if (m_font.openFromFile(Config::FONT_PATH)) {
             m_hasFont = true;
-            m_trackText.emplace(m_font, m_trackName, 18); // Increased size to 18
-            m_trackText->setFillColor(sf::Color::White);
-            m_trackText->setOutlineColor(sf::Color::Black);
-            m_trackText->setOutlineThickness(1.0f);
-            m_textXPos = windowWidth;
+        } else {
+            std::cerr << "[Warning] Failed to load font from: " << Config::FONT_PATH << std::endl;
+        }
+
+        // Load a random audio track at startup if playlist is found
+        if (!m_playlist.empty()) {
+            std::uniform_int_distribution<size_t> dist(0, m_playlist.size() - 1);
+            size_t initialIndex = dist(m_rng);
+            loadTrack(initialIndex, false);
         }
 
         // Center position & button layout
@@ -273,35 +276,132 @@ public:
     }
 
 private:
+    void scanPlaylist() {
+        m_playlist.clear();
+
+        if (fs::exists(Config::MUSIC_DIR) && fs::is_directory(Config::MUSIC_DIR)) {
+            for (const auto& entry : fs::directory_iterator(Config::MUSIC_DIR)) {
+                if (entry.is_regular_file()) {
+                    std::string ext = entry.path().extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+
+                    if (ext == ".mp3" || ext == ".wav" || ext == ".ogg" || ext == ".flac") {
+                        m_playlist.push_back(entry.path().string());
+                    }
+                }
+            }
+            std::sort(m_playlist.begin(), m_playlist.end());
+        }
+
+        if (m_playlist.empty() && fs::exists("assets/") && fs::is_directory("assets/")) {
+            for (const auto& entry : fs::directory_iterator("assets/")) {
+                if (entry.is_regular_file()) {
+                    std::string ext = entry.path().extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+
+                    if (ext == ".mp3" || ext == ".wav" || ext == ".ogg" || ext == ".flac") {
+                        m_playlist.push_back(entry.path().string());
+                    }
+                }
+            }
+            std::sort(m_playlist.begin(), m_playlist.end());
+        }
+
+        if (m_playlist.empty() && fs::exists(Config::SINGLE_AUDIO_FALLBACK)) {
+            m_playlist.push_back(Config::SINGLE_AUDIO_FALLBACK);
+        }
+    }
+
+    bool loadTrack(size_t index, bool startPlaying) {
+        if (m_playlist.empty() || index >= m_playlist.size()) return false;
+
+        m_music.stop();
+
+        const std::string& path = m_playlist[index];
+        if (!m_music.openFromFile(path)) {
+            std::cerr << "[Error] Failed to open track: " << path << std::endl;
+            return false;
+        }
+
+        m_music.setLooping(false);
+
+        m_hasAudio = true;
+        m_currentTrackIndex = index;
+
+        m_trackName = fs::path(path).stem().string();
+
+        if (m_hasFont) {
+            m_trackText.emplace(m_font, m_trackName, 18);
+            m_trackText->setFillColor(sf::Color::White);
+            m_trackText->setOutlineColor(sf::Color::Black);
+            m_trackText->setOutlineThickness(1.0f);
+            m_textXPos = static_cast<float>(m_window.getSize().x);
+        }
+
+        if (startPlaying) {
+            m_music.play();
+            m_wasPlaying = true;
+        } else {
+            m_wasPlaying = false;
+        }
+
+        return true;
+    }
+
     void triggerPetEffect(sf::Vector2f clickPos) {
         m_squishTimer = 0.25f;
         m_hearts.push_back({clickPos, 255.0f, 1.2f});
     }
 
     void toggleMusic() {
-        if (!m_hasAudio) return;
+        if (!m_hasAudio && !m_playlist.empty()) {
+            std::uniform_int_distribution<size_t> dist(0, m_playlist.size() - 1);
+            size_t randomIndex = dist(m_rng);
+            loadTrack(randomIndex, true);
+            return;
+        }
 
         if (m_music.getStatus() == sf::Music::Status::Playing) {
             m_music.pause();
+            m_wasPlaying = false;
         } else {
             m_music.play();
+            m_wasPlaying = true;
         }
     }
 
     void previousTrack() {
-        if (m_hasAudio) {
-            m_music.setPlayingOffset(sf::Time::Zero);
+        if (m_playlist.empty()) return;
+
+        bool shouldPlay = (m_music.getStatus() == sf::Music::Status::Playing) || m_wasPlaying;
+        size_t prevIndex;
+
+        if (!m_history.empty()) {
+            prevIndex = m_history.back();
+            m_history.pop_back();
+        } else {
+            prevIndex = (m_currentTrackIndex + m_playlist.size() - 1) % m_playlist.size();
         }
-        m_currentFrame = (m_currentFrame - 1 + m_totalFrames) % m_totalFrames;
-        updateTextureFrame(m_currentFrame);
+
+        loadTrack(prevIndex, shouldPlay || !m_hasAudio);
     }
 
     void nextTrack() {
-        if (m_hasAudio) {
-            m_music.setPlayingOffset(sf::Time::Zero);
+        if (m_playlist.empty()) return;
+
+        bool shouldPlay = (m_music.getStatus() == sf::Music::Status::Playing) || m_wasPlaying;
+        
+        m_history.push_back(m_currentTrackIndex);
+
+        size_t nextIndex = m_currentTrackIndex;
+        if (m_playlist.size() > 1) {
+            std::uniform_int_distribution<size_t> dist(0, m_playlist.size() - 1);
+            do {
+                nextIndex = dist(m_rng);
+            } while (nextIndex == m_currentTrackIndex);
         }
-        m_currentFrame = (m_currentFrame + 1) % m_totalFrames;
-        updateTextureFrame(m_currentFrame);
+
+        loadTrack(nextIndex, shouldPlay || !m_hasAudio);
     }
 
     void updateAnimation(float dt) {
@@ -311,7 +411,10 @@ private:
             m_animClock.restart();
         }
 
-        // Marquee Running Text Physics (Snapped to integer pixels)
+        if (m_hasAudio && m_wasPlaying && m_music.getStatus() == sf::Music::Status::Stopped) {
+            nextTrack();
+        }
+
         if (m_hasFont && m_trackText && m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
             m_textXPos -= Config::SCROLL_SPEED * dt;
             float textWidth = m_trackText->getLocalBounds().size.x;
@@ -324,7 +427,6 @@ private:
             m_textXPos = static_cast<float>(m_window.getSize().x);
         }
 
-        // Smooth Hover Decay
         if (m_hoverTimer > 0.0f) {
             m_hoverTimer -= dt;
             m_isHovered = true;
@@ -398,7 +500,6 @@ private:
 
                     m_hoverTimer = 0.5f;
 
-                    // Button Hit Testing
                     if (m_playBg.getGlobalBounds().contains(clickPos)) {
                         toggleMusic();
                     } 
@@ -408,13 +509,11 @@ private:
                     else if (m_nextBg.getGlobalBounds().contains(clickPos)) {
                         nextTrack();
                     }
-                    // Exclude clicks directly on the running track text banner
                     else if (m_hasFont && m_trackText && m_hasAudio && 
                              m_music.getStatus() == sf::Music::Status::Playing && 
                              m_trackText->getGlobalBounds().contains(clickPos)) {
-                        // Ignore text click so it doesn't trigger Totoro petting
+                        // Ignore text click
                     }
-                    // Petting Handoff
                     else {
                         triggerPetEffect(clickPos);
 
@@ -433,26 +532,21 @@ private:
             m_window.draw(*m_sprite);
         }
 
-        // Draw Running MP3 Track Title Banner when Music is Playing
         if (m_hasFont && m_trackText && m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
             m_window.draw(*m_trackText);
         }
 
-        // Draw Heart Particles
         for (const auto& heart : m_hearts) {
             m_heartShape.setPosition(heart.position);
             m_heartShape.setFillColor(sf::Color(255, 105, 180, static_cast<std::uint8_t>(heart.alpha)));
             m_window.draw(m_heartShape);
         }
 
-        // Draw Hover UI Cluster
         if (m_isHovered) {
-            // Previous Button
             m_window.draw(m_prevBg);
             m_window.draw(m_prevTriangle);
             m_window.draw(m_prevBar);
 
-            // Play / Pause Button
             m_window.draw(m_playBg);
             if (m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
                 m_window.draw(m_pauseBar1);
@@ -461,7 +555,6 @@ private:
                 m_window.draw(m_playIcon);
             }
 
-            // Next Button
             m_window.draw(m_nextBg);
             m_window.draw(m_nextTriangle);
             m_window.draw(m_nextBar);
@@ -474,25 +567,27 @@ private:
     sf::Texture                m_texture;
     std::optional<sf::Sprite>  m_sprite;
 
-    // Font & Running Marquee Banner
     sf::Font                   m_font;
     std::optional<sf::Text>    m_trackText;
     bool                       m_hasFont   = false;
     float                      m_textXPos  = 0.0f;
     std::string                m_trackName;
 
-    // Animation & Audio State
+    std::vector<std::string>   m_playlist;
+    std::vector<size_t>        m_history;
+    size_t                     m_currentTrackIndex = 0;
+    std::mt19937               m_rng{std::random_device{}()};
+
     sf::Clock                  m_animClock;
     sf::Music                  m_music;
     bool                       m_hasAudio    = false;
+    bool                       m_wasPlaying  = false;
     float                      m_squishTimer = 0.0f;
     float                      m_hoverTimer  = 0.0f;
 
-    // Heart Particle Overlay
     sf::ConvexShape            m_heartShape;
     std::vector<HeartParticle> m_hearts;
 
-    // Hover UI Overlay Shapes
     sf::CircleShape            m_playBg;
     sf::ConvexShape            m_playIcon;
     sf::RectangleShape         m_pauseBar1;
