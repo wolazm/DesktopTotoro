@@ -31,7 +31,7 @@ namespace Config {
     constexpr float TOP_PADDING         = 45.0f; 
     constexpr unsigned int TARGET_FPS   = 60;    
     constexpr float SCROLL_SPEED        = 45.0f; // Marquee text speed (pixels/sec)
-    constexpr float BOTTOM_ROW_Y_OFFSET = 16.0f;  // Vertical correction for row 2 alignment
+    constexpr float BOTTOM_ROW_Y_OFFSET = 16.0f; // Vertical correction for row 2 alignment
 }
 
 // ============================================================================
@@ -41,6 +41,20 @@ struct HeartParticle {
     sf::Vector2f position;
     float alpha = 255.0f;
     float scale = 1.0f;
+};
+
+// ============================================================================
+// Susuwatari (Soot Sprite) Particle Structure
+// ============================================================================
+struct SootSprite {
+    sf::Vector2f position;
+    sf::Vector2f velocity;
+    float size        = 10.0f;
+    float alpha       = 255.0f;
+    float lifetime    = 1.8f;
+    float maxLifetime = 1.8f;
+    float wigglePhase = 0.0f;
+    sf::Color starColor{255, 255, 255}; // Star candy color
 };
 
 // ============================================================================
@@ -323,6 +337,9 @@ private:
             return false;
         }
 
+        // Attempt loading into memory buffer for direct PCM analysis
+        m_analysisLoaded = m_analysisBuffer.loadFromFile(path);
+
         m_music.setLooping(false);
 
         m_hasAudio = true;
@@ -415,6 +432,103 @@ private:
             nextTrack();
         }
 
+        // Real-Time Audio Spectrum Analysis & Beat Pulse Processing
+        if (m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
+            bool isBeatDetected = false;
+
+            if (m_analysisLoaded) {
+                float sampleRate          = static_cast<float>(m_analysisBuffer.getSampleRate());
+                unsigned int channelCount = m_analysisBuffer.getChannelCount();
+                std::size_t totalSamples  = m_analysisBuffer.getSampleCount();
+                const std::int16_t* samples = m_analysisBuffer.getSamples();
+
+                float currentSec          = m_music.getPlayingOffset().asSeconds();
+                std::size_t sampleIndex   = static_cast<std::size_t>(currentSec * sampleRate) * channelCount;
+
+                constexpr std::size_t windowSize = 1024;
+                double sumSquare                 = 0.0;
+                std::size_t count                = 0;
+
+                for (std::size_t i = sampleIndex; i < sampleIndex + windowSize && i < totalSamples; ++i) {
+                    double sampleNorm = samples[i] / 32768.0;
+                    sumSquare += sampleNorm * sampleNorm;
+                    count++;
+                }
+
+                float rms = (count > 0) ? std::sqrt(static_cast<float>(sumSquare / count)) : 0.0f;
+                m_audioEnergy = m_audioEnergy * 0.7f + rms * 0.3f; // Smooth envelope
+
+                m_beatCooldown -= dt;
+                if (rms > 0.04f && rms > m_audioEnergy * 1.1f && m_beatCooldown <= 0.0f) {
+                    isBeatDetected = true;
+                    m_beatCooldown = 0.28f;
+                }
+            } else {
+                // Procedural Rhythm Pulse Engine Fallback (~120 BPM)
+                m_rhythmTimer += dt;
+                m_audioEnergy = 0.15f + 0.12f * std::sin(m_rhythmTimer * 12.566f);
+
+                m_beatCooldown -= dt;
+                if (m_beatCooldown <= 0.0f) {
+                    isBeatDetected = true;
+                    m_beatCooldown = 0.45f; 
+                }
+            }
+
+            if (isBeatDetected) {
+                // Restricted 4-color palette: White, Pink, Green, Yellow
+                static const sf::Color STAR_PALETTE[] = {
+                    sf::Color(255, 255, 255), // Pure White
+                    sf::Color(255, 170, 200), // Pastel Pink
+                    sf::Color(160, 245, 180), // Pastel Green
+                    sf::Color(255, 235, 120)  // Pastel Yellow
+                };
+
+                std::uniform_int_distribution<int> countDist(1, 3);
+                std::uniform_real_distribution<float> vxDist(-60.0f, 60.0f);
+                std::uniform_real_distribution<float> vyDist(-110.0f, -45.0f);
+                std::uniform_real_distribution<float> sizeDist(7.0f, 12.0f);
+                std::uniform_int_distribution<size_t> colorDist(0, 3);
+
+                float windowWidth  = static_cast<float>(m_window.getSize().x);
+                float windowHeight = static_cast<float>(m_window.getSize().y);
+                std::uniform_real_distribution<float> posXDist(15.0f, windowWidth - 15.0f);
+
+                int toSpawn = countDist(m_rng);
+                for (int i = 0; i < toSpawn; ++i) {
+                    SootSprite soot;
+                    soot.position    = { posXDist(m_rng), windowHeight - 10.0f };
+                    soot.velocity    = { vxDist(m_rng), vyDist(m_rng) };
+                    soot.size        = sizeDist(m_rng);
+                    soot.alpha       = 255.0f;
+                    soot.lifetime    = 1.8f;
+                    soot.maxLifetime = 1.8f;
+                    soot.wigglePhase = vxDist(m_rng);
+                    soot.starColor   = STAR_PALETTE[colorDist(m_rng)];
+                    m_sootSprites.push_back(soot);
+                }
+            }
+        } else {
+            m_audioEnergy = 0.0f;
+        }
+
+        // Update Susuwatari Physics & Morph Logic
+        for (auto it = m_sootSprites.begin(); it != m_sootSprites.end(); ) {
+            it->position += it->velocity * dt;
+            it->velocity.y += 35.0f * dt; // Soft buoyancy / gravity
+            it->velocity.x += std::sin(it->wigglePhase * 4.0f) * 20.0f * dt;
+            it->wigglePhase += dt * 5.0f;
+
+            it->lifetime -= dt;
+
+            if (it->lifetime <= 0.0f) {
+                it = m_sootSprites.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // Marquee Running Text Physics
         if (m_hasFont && m_trackText && m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
             m_textXPos -= Config::SCROLL_SPEED * dt;
             float textWidth = m_trackText->getLocalBounds().size.x;
@@ -427,6 +541,7 @@ private:
             m_textXPos = static_cast<float>(m_window.getSize().x);
         }
 
+        // Smooth Hover Decay
         if (m_hoverTimer > 0.0f) {
             m_hoverTimer -= dt;
             m_isHovered = true;
@@ -440,6 +555,7 @@ private:
             }
         }
 
+        // Sprite Squish & Music Beat Bounce Dynamics
         if (m_sprite) {
             if (m_squishTimer > 0.0f) {
                 m_squishTimer -= dt;
@@ -449,6 +565,11 @@ private:
                 float squishX = Config::SCALE_FACTOR * (1.0f + 0.15f * std::sin(progress * 3.14159f));
 
                 m_sprite->setScale({squishX, squishY});
+            } else if (m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
+                // Dance to the beat using audio RMS energy
+                float bopScaleY = Config::SCALE_FACTOR * (1.0f - 0.12f * m_audioEnergy);
+                float bopScaleX = Config::SCALE_FACTOR * (1.0f + 0.08f * m_audioEnergy);
+                m_sprite->setScale({bopScaleX, bopScaleY});
             } else {
                 m_sprite->setScale({Config::SCALE_FACTOR, Config::SCALE_FACTOR});
             }
@@ -478,9 +599,96 @@ private:
             const float windowWidth  = static_cast<float>(m_window.getSize().x);
             const float windowHeight = static_cast<float>(m_window.getSize().y);
 
-            // Dynamically adjust Y position depending on row to align grounding
             float yOffset = (row == 1) ? Config::BOTTOM_ROW_Y_OFFSET : 0.0f;
             m_sprite->setPosition({windowWidth / 2.0f, windowHeight + yOffset});
+        }
+    }
+
+    void drawSootSprite(const SootSprite& soot) {
+        float lifeProgress = 1.0f - (soot.lifetime / soot.maxLifetime); // 0.0 (birth) to 1.0 (death)
+
+        // --- 1. RENDER OPAQUE SOOT SPRITE (First 40% of lifetime) ---
+        if (lifeProgress < 0.4f) {
+            sf::Color bodyColor(20, 20, 20, 255);
+            sf::Color eyeWhite(255, 255, 255, 255);
+            sf::Color eyePupil(0, 0, 0, 255);
+
+            sf::CircleShape body(soot.size);
+            body.setOrigin({soot.size, soot.size});
+            body.setPosition(soot.position);
+            body.setFillColor(bodyColor);
+            m_window.draw(body);
+
+            constexpr int SPIKES = 8;
+            for (int i = 0; i < SPIKES; ++i) {
+                float angle = (i * 2.0f * 3.14159f / SPIKES) + soot.wigglePhase;
+                sf::Vector2f spikePos = soot.position + sf::Vector2f(std::cos(angle), std::sin(angle)) * (soot.size * 0.75f);
+                sf::CircleShape spike(soot.size * 0.4f);
+                spike.setOrigin({soot.size * 0.4f, soot.size * 0.4f});
+                spike.setPosition(spikePos);
+                spike.setFillColor(bodyColor);
+                m_window.draw(spike);
+            }
+
+            float eyeRadius   = soot.size * 0.35f;
+            float pupilRadius = eyeRadius * 0.45f;
+            sf::Vector2f leftEyePos  = soot.position + sf::Vector2f(-soot.size * 0.35f, -soot.size * 0.2f);
+            sf::Vector2f rightEyePos = soot.position + sf::Vector2f(soot.size * 0.35f, -soot.size * 0.2f);
+
+            sf::CircleShape leftEye(eyeRadius);
+            leftEye.setOrigin({eyeRadius, eyeRadius});
+            leftEye.setPosition(leftEyePos);
+            leftEye.setFillColor(eyeWhite);
+            m_window.draw(leftEye);
+
+            sf::CircleShape rightEye(eyeRadius);
+            rightEye.setOrigin({eyeRadius, eyeRadius});
+            rightEye.setPosition(rightEyePos);
+            rightEye.setFillColor(eyeWhite);
+            m_window.draw(rightEye);
+
+            sf::Vector2f pupilDir = (soot.velocity.x != 0.0f || soot.velocity.y != 0.0f) ? 
+                soot.velocity / std::sqrt(soot.velocity.x * soot.velocity.x + soot.velocity.y * soot.velocity.y) * (eyeRadius * 0.3f) : sf::Vector2f(0.0f, 0.0f);
+
+            sf::CircleShape leftPupil(pupilRadius);
+            leftPupil.setOrigin({pupilRadius, pupilRadius});
+            leftPupil.setPosition(leftEyePos + pupilDir);
+            leftPupil.setFillColor(eyePupil);
+            m_window.draw(leftPupil);
+
+            sf::CircleShape rightPupil(pupilRadius);
+            rightPupil.setOrigin({pupilRadius, pupilRadius});
+            rightPupil.setPosition(rightEyePos + pupilDir);
+            rightPupil.setFillColor(eyePupil);
+            m_window.draw(rightPupil);
+        } 
+        // --- 2. RENDER CHUNKY HEXAGON STAR (Inner radius increased for a thicker center) ---
+        else {
+            float starScaleProgress = (lifeProgress - 0.4f) / 0.6f; // 0.0 to 1.0
+            float starSize = soot.size * (1.2f * (1.0f - starScaleProgress));
+            if (starSize <= 0.5f) return;
+
+            sf::Color starCol = soot.starColor;
+            starCol.a = 255; // 100% OPAQUE to prevent Windows Chroma Key purple background blending
+
+            constexpr std::size_t STAR_POINTS = 12; // 6-pointed star
+            sf::ConvexShape star(STAR_POINTS);
+
+            float outerRadius = starSize * 1.15f;
+            float innerRadius = starSize * 0.78f; // Increased from 0.5f to 0.78f for a chunky, less pointy center
+
+            for (std::size_t i = 0; i < STAR_POINTS; ++i) {
+                float angle = i * 3.14159265f / 6.0f - 1.5707963f; // 30 degrees per vertex
+                float r     = (i % 2 == 0) ? outerRadius : innerRadius;
+                star.setPoint(i, {std::cos(angle) * r, std::sin(angle) * r});
+            }
+
+            star.setOrigin({0.0f, 0.0f});
+            star.setPosition(soot.position);
+            star.setFillColor(starCol);
+            star.setRotation(sf::degrees(soot.wigglePhase * 40.0f));
+
+            m_window.draw(star);
         }
     }
 
@@ -539,6 +747,11 @@ private:
             m_window.draw(*m_sprite);
         }
 
+        // Draw Susuwatari (Soot Sprites / Hexagon Stars)
+        for (const auto& soot : m_sootSprites) {
+            drawSootSprite(soot);
+        }
+
         if (m_hasFont && m_trackText && m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
             m_window.draw(*m_trackText);
         }
@@ -585,6 +798,13 @@ private:
     size_t                     m_currentTrackIndex = 0;
     std::mt19937               m_rng{std::random_device{}()};
 
+    // Audio Analysis Buffer & Visualizer State
+    sf::SoundBuffer            m_analysisBuffer;
+    bool                       m_analysisLoaded = false;
+    float                      m_audioEnergy    = 0.0f;
+    float                      m_beatCooldown   = 0.0f;
+    float                      m_rhythmTimer    = 0.0f; // Rhythm pulse clock fallback
+
     sf::Clock                  m_animClock;
     sf::Music                  m_music;
     bool                       m_hasAudio    = false;
@@ -592,8 +812,10 @@ private:
     float                      m_squishTimer = 0.0f;
     float                      m_hoverTimer  = 0.0f;
 
+    // Particle Overlays
     sf::ConvexShape            m_heartShape;
     std::vector<HeartParticle> m_hearts;
+    std::vector<SootSprite>    m_sootSprites;
 
     sf::CircleShape            m_playBg;
     sf::ConvexShape            m_playIcon;
