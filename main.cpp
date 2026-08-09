@@ -18,7 +18,7 @@ namespace fs = std::filesystem;
 // Application Configuration Parameters
 // ============================================================================
 namespace Config {
-    const std::string SPRITE_SHEET_PATH = "assets/animations/totoro_idle.png"; // Updated sprite sheet path
+    const std::string SPRITE_SHEET_PATH = "assets/animations/totoro_idle.png"; 
     const std::string MUSIC_DIR         = "assets/music/";            // Folder to scan for track files
     const std::string SINGLE_AUDIO_FALLBACK = "assets/studio_ghibli.mp3"; // Fallback single track
     const std::string FONT_PATH         = "assets/fonts/Comfortaa.ttf"; // Primary font path
@@ -31,6 +31,7 @@ namespace Config {
     constexpr float TOP_PADDING         = 45.0f; 
     constexpr unsigned int TARGET_FPS   = 60;    
     constexpr float SCROLL_SPEED        = 45.0f; // Marquee text speed (pixels/sec)
+    constexpr float BOTTOM_ROW_Y_OFFSET = 16.0f;  // Vertical correction for row 2 alignment
 }
 
 // ============================================================================
@@ -158,7 +159,6 @@ public:
 
         m_sprite.emplace(m_texture);
         m_sprite->setOrigin({static_cast<float>(m_frameWidth) / 2.0f, static_cast<float>(m_frameHeight)});
-        m_sprite->setPosition({windowWidth / 2.0f, windowHeight});
         m_sprite->setScale({Config::SCALE_FACTOR, Config::SCALE_FACTOR});
         
         updateTextureFrame(0);
@@ -474,6 +474,13 @@ private:
 
         if (m_sprite) {
             m_sprite->setTextureRect(sf::IntRect({frameX, frameY}, {m_frameWidth, m_frameHeight}));
+
+            const float windowWidth  = static_cast<float>(m_window.getSize().x);
+            const float windowHeight = static_cast<float>(m_window.getSize().y);
+
+            // Dynamically adjust Y position depending on row to align grounding
+            float yOffset = (row == 1) ? Config::BOTTOM_ROW_Y_OFFSET : 0.0f;
+            m_sprite->setPosition({windowWidth / 2.0f, windowHeight + yOffset});
         }
     }
 
