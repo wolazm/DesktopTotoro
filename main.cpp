@@ -1,6 +1,7 @@
 #include <SFML/Graphics.hpp>
 #include <SFML/Audio.hpp>
 #include <windows.h>
+#include <wininet.h>
 #include <iostream>
 #include <queue>
 #include <vector>
@@ -11,6 +12,11 @@
 #include <filesystem>
 #include <algorithm>
 #include <random>
+#include <thread>
+#include <atomic>
+#include <chrono>
+
+#pragma comment(lib, "wininet.lib")
 
 namespace fs = std::filesystem;
 
@@ -18,24 +24,30 @@ namespace fs = std::filesystem;
 // Application Configuration Parameters
 // ============================================================================
 namespace Config {
-    const std::string SPRITE_SHEET_PATH = "assets/animations/totoro_idle.png"; 
-    const std::string MUSIC_DIR         = "assets/music/";            // Folder to scan for track files
-    const std::string SINGLE_AUDIO_FALLBACK = "assets/studio_ghibli.mp3"; // Fallback single track
-    const std::string FONT_PATH         = "assets/fonts/Comfortaa.ttf"; // Primary font path
-    const sf::Color CHROMA_KEY          = sf::Color(255, 0, 255);     
+    const std::string SPRITE_SHEET_PATH       = "assets/animations/totoro_idle.png"; 
+    const std::string RAIN_SPRITE_SHEET_PATH  = "assets/animations/totoro_rain.png"; // Rain sprite sheet
+    const std::string MUSIC_DIR               = "assets/music/";            // Folder to scan for track files
+    const std::string SINGLE_AUDIO_FALLBACK   = "assets/studio_ghibli.mp3"; // Fallback single track
+    const std::string FONT_PATH               = "assets/fonts/Comfortaa.ttf"; // Primary font path
+    const sf::Color CHROMA_KEY                = sf::Color(255, 0, 255);     
     
-    constexpr int GRID_COLS             = 4;     
-    constexpr int GRID_ROWS             = 2;     
-    constexpr float FRAME_TIME_SEC      = 5.0f;  
-    constexpr float SCALE_FACTOR        = 0.5f;  
-    constexpr float TOP_PADDING         = 45.0f; 
-    constexpr unsigned int TARGET_FPS   = 60;    
-    constexpr float SCROLL_SPEED        = 45.0f; // Marquee text speed (pixels/sec)
-    constexpr float BOTTOM_ROW_Y_OFFSET = 16.0f; // Vertical correction for row 2 alignment
+    // Weather API Settings
+    const std::string WEATHER_API_KEY         = "YOUR_OPENWEATHERMAP_API_KEY"; // Replace with your OpenWeatherMap key
+    const std::string CITY_NAME               = "Austin,US";
+    constexpr int WEATHER_UPDATE_INTERVAL_SEC = 900; // Poll weather every 15 minutes
+    
+    constexpr int GRID_COLS                   = 4;     
+    constexpr int GRID_ROWS                   = 2;     
+    constexpr float FRAME_TIME_SEC            = 5.0f;  
+    constexpr float SCALE_FACTOR              = 0.5f;  
+    constexpr float TOP_PADDING               = 45.0f; 
+    constexpr unsigned int TARGET_FPS         = 60;    
+    constexpr float SCROLL_SPEED              = 45.0f; // Marquee text speed (pixels/sec)
+    constexpr float BOTTOM_ROW_Y_OFFSET       = 16.0f; // Vertical correction for row 2 alignment
 }
 
 // ============================================================================
-// Floating Heart Particle Structure
+// Particle Structures
 // ============================================================================
 struct HeartParticle {
     sf::Vector2f position;
@@ -43,9 +55,6 @@ struct HeartParticle {
     float scale = 1.0f;
 };
 
-// ============================================================================
-// Susuwatari (Soot Sprite) Particle Structure
-// ============================================================================
 struct SootSprite {
     sf::Vector2f position;
     sf::Vector2f velocity;
@@ -57,10 +66,53 @@ struct SootSprite {
     sf::Color starColor{255, 255, 255}; // Star candy color
 };
 
+struct RainDrop {
+    sf::Vector2f position;
+    float length = 12.0f;
+    float speed  = 400.0f;
+    float alpha  = 200.0f;
+};
+
+// ============================================================================
+// WinINet Native HTTPS Network Utility
+// ============================================================================
+std::string fetchURL(const std::string& host, const std::string& path) {
+    HINTERNET hInternet = ::InternetOpenA("TotoroCompanion/1.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    if (!hInternet) return "";
+
+    HINTERNET hConnect = ::InternetConnectA(hInternet, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (!hConnect) { ::InternetCloseHandle(hInternet); return ""; }
+
+    HINTERNET hRequest = ::HttpOpenRequestA(hConnect, "GET", path.c_str(), NULL, NULL, NULL, INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD, 0);
+    if (!hRequest) { ::InternetCloseHandle(hConnect); ::InternetCloseHandle(hInternet); return ""; }
+
+    std::string response;
+    if (::HttpSendRequestA(hRequest, NULL, 0, NULL, 0)) {
+        char buffer[1024];
+        DWORD bytesRead = 0;
+        while (::InternetReadFile(hRequest, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0) {
+            buffer[bytesRead] = '\0';
+            response += buffer;
+        }
+    }
+
+    ::InternetCloseHandle(hRequest);
+    ::InternetCloseHandle(hConnect);
+    ::InternetCloseHandle(hInternet);
+    return response;
+}
+
+bool parseIsRaining(const std::string& json) {
+    if (json.empty()) return false;
+    return (json.find("\"main\":\"Rain\"") != std::string::npos ||
+            json.find("\"main\":\"Drizzle\"") != std::string::npos ||
+            json.find("\"main\":\"Thunderstorm\"") != std::string::npos ||
+            json.find("\"main\":\"Snow\"") != std::string::npos);
+}
+
 // ============================================================================
 // Platform-Specific Utilities (Windows API)
 // ============================================================================
-
 void applyWin32TransparentStyle(sf::WindowHandle handle, sf::Color keyColor) {
     HWND hwnd = static_cast<HWND>(handle);
 
@@ -80,14 +132,26 @@ void applyWin32TransparentStyle(sf::WindowHandle handle, sf::Color keyColor) {
 // ============================================================================
 // Image Processing Pipeline
 // ============================================================================
-
 void replaceBackgroundWithChromaKey(sf::Image& image, sf::Color fillKey) {
     const sf::Vector2u size = image.getSize();
+    if (size.x == 0 || size.y == 0) return;
+
     std::vector<std::vector<bool>> visited(size.x, std::vector<bool>(size.y, false));
     std::queue<sf::Vector2u> searchQueue;
 
-    searchQueue.push({0, 0});
-    visited[0][0] = true;
+    // Seed all 4 outer borders of the sprite sheet
+    for (unsigned int x = 0; x < size.x; ++x) {
+        searchQueue.push({x, 0});
+        searchQueue.push({x, size.y - 1});
+        visited[x][0] = true;
+        visited[x][size.y - 1] = true;
+    }
+    for (unsigned int y = 0; y < size.y; ++y) {
+        searchQueue.push({0, y});
+        searchQueue.push({size.x - 1, y});
+        visited[0][y] = true;
+        visited[size.x - 1][y] = true;
+    }
 
     const int dx[] = { 1, -1, 0, 0 };
     const int dy[] = { 0, 0, 1, -1 };
@@ -96,22 +160,22 @@ void replaceBackgroundWithChromaKey(sf::Image& image, sf::Color fillKey) {
         const sf::Vector2u current = searchQueue.front();
         searchQueue.pop();
 
-        image.setPixel(current, fillKey);
+        sf::Color pixel = image.getPixel(current);
 
-        for (int i = 0; i < 4; ++i) {
-            const int nx = static_cast<int>(current.x) + dx[i];
-            const int ny = static_cast<int>(current.y) + dy[i];
+        bool isWhiteOrGrayBg   = (pixel.r > 180 && pixel.g > 180 && pixel.b > 180);
+        bool isCheckerboardGray = (pixel.r == 204 && pixel.g == 204 && pixel.b == 204) ||
+                                 (pixel.r == 153 && pixel.g == 153 && pixel.b == 153);
 
-            if (nx >= 0 && nx < static_cast<int>(size.x) && 
-                ny >= 0 && ny < static_cast<int>(size.y)) {
-                
-                if (!visited[nx][ny]) {
-                    const sf::Color pixel = image.getPixel({static_cast<unsigned int>(nx), 
-                                                            static_cast<unsigned int>(ny)});
+        if (isWhiteOrGrayBg || isCheckerboardGray) {
+            image.setPixel(current, fillKey);
 
-                    const bool isDarkOutline = (pixel.r < 90 && pixel.g < 90 && pixel.b < 90);
+            for (int i = 0; i < 4; ++i) {
+                int nx = static_cast<int>(current.x) + dx[i];
+                int ny = static_cast<int>(current.y) + dy[i];
 
-                    if (!isDarkOutline) {
+                if (nx >= 0 && nx < static_cast<int>(size.x) &&
+                    ny >= 0 && ny < static_cast<int>(size.y)) {
+                    if (!visited[nx][ny]) {
                         visited[nx][ny] = true;
                         searchQueue.push({static_cast<unsigned int>(nx), static_cast<unsigned int>(ny)});
                     }
@@ -124,29 +188,44 @@ void replaceBackgroundWithChromaKey(sf::Image& image, sf::Color fillKey) {
 // ============================================================================
 // Desktop Companion Application Class
 // ============================================================================
-
 class DesktopCompanion {
 public:
     DesktopCompanion() = default;
 
+    ~DesktopCompanion() {
+        m_stopWeatherThread = true;
+        if (m_weatherThread.joinable()) {
+            m_weatherThread.join();
+        }
+    }
+
     bool initialize() {
-        sf::Image rawImage;
-        if (!rawImage.loadFromFile(Config::SPRITE_SHEET_PATH)) {
+        // Load Idle Texture
+        sf::Image rawIdleImage;
+        if (!rawIdleImage.loadFromFile(Config::SPRITE_SHEET_PATH)) {
             std::cerr << "[Error] Failed to load sprite sheet: " << Config::SPRITE_SHEET_PATH << std::endl;
             return false;
         }
-
-        replaceBackgroundWithChromaKey(rawImage, Config::CHROMA_KEY);
-
-        if (!m_texture.loadFromImage(rawImage)) {
-            std::cerr << "[Error] Failed to convert image to texture buffer." << std::endl;
+        replaceBackgroundWithChromaKey(rawIdleImage, Config::CHROMA_KEY);
+        if (!m_idleTexture.loadFromImage(rawIdleImage)) {
+            std::cerr << "[Error] Failed to convert idle image to texture." << std::endl;
             return false;
+        }
+
+        // Load Rain Texture (Fallback to idle texture if file missing or conversion fails)
+        sf::Image rawRainImage;
+        if (rawRainImage.loadFromFile(Config::RAIN_SPRITE_SHEET_PATH) &&
+            m_rainTexture.loadFromImage(rawRainImage)) {
+            m_hasRainTexture = true;
+        } else {
+            std::cerr << "[Warning] Could not load " << Config::RAIN_SPRITE_SHEET_PATH << ". Using idle texture." << std::endl;
+            m_rainTexture = m_idleTexture;
         }
 
         // Build Playlist from assets/music/ directory or single fallback track
         scanPlaylist();
 
-        const sf::Vector2u totalSize = rawImage.getSize();
+        const sf::Vector2u totalSize = rawIdleImage.getSize();
         m_frameWidth  = totalSize.x / Config::GRID_COLS;
         m_frameHeight = totalSize.y / Config::GRID_ROWS;
         m_totalFrames = Config::GRID_COLS * Config::GRID_ROWS;
@@ -171,7 +250,7 @@ public:
 
         applyWin32TransparentStyle(m_window.getNativeHandle(), Config::CHROMA_KEY);
 
-        m_sprite.emplace(m_texture);
+        m_sprite.emplace(m_idleTexture);
         m_sprite->setOrigin({static_cast<float>(m_frameWidth) / 2.0f, static_cast<float>(m_frameHeight)});
         m_sprite->setScale({Config::SCALE_FACTOR, Config::SCALE_FACTOR});
         
@@ -196,7 +275,7 @@ public:
         const float topPointY    = Config::TOP_PADDING + 22.0f; 
         const float buttonOffset = 42.0f;                        
 
-        // --- PLAY / PAUSE BUTTON (20px Radius) ---
+        // --- PLAY / PAUSE BUTTON ---
         m_playBg.setRadius(20.0f);
         m_playBg.setOrigin({20.0f, 20.0f});
         m_playBg.setFillColor(sf::Color(0, 0, 0, 200));
@@ -222,7 +301,7 @@ public:
         m_pauseBar2.setOrigin({2.0f, 8.0f});
         m_pauseBar2.setPosition({centerPointX + 4.0f, topPointY});
 
-        // --- PREVIOUS BUTTON (14px Radius) ---
+        // --- PREVIOUS BUTTON ---
         m_prevBg.setRadius(14.0f);
         m_prevBg.setOrigin({14.0f, 14.0f});
         m_prevBg.setFillColor(sf::Color(0, 0, 0, 200));
@@ -243,7 +322,7 @@ public:
         m_prevBar.setOrigin({1.25f, 5.5f});
         m_prevBar.setPosition({centerPointX - buttonOffset - 5.0f, topPointY});
 
-        // --- NEXT BUTTON (14px Radius) ---
+        // --- NEXT BUTTON ---
         m_nextBg.setRadius(14.0f);
         m_nextBg.setOrigin({14.0f, 14.0f});
         m_nextBg.setFillColor(sf::Color(0, 0, 0, 200));
@@ -276,6 +355,9 @@ public:
         m_heartShape.setPoint(7, {4.0f, -2.0f});
         m_heartShape.setFillColor(sf::Color(255, 105, 180));
 
+        // Start Background Weather Sync Thread
+        startWeatherWorker();
+
         return true;
     }
 
@@ -290,6 +372,22 @@ public:
     }
 
 private:
+    void startWeatherWorker() {
+        m_weatherThread = std::thread([this]() {
+            while (!m_stopWeatherThread) {
+                if (!Config::WEATHER_API_KEY.empty() && Config::WEATHER_API_KEY != "YOUR_OPENWEATHERMAP_API_KEY") {
+                    std::string path = "/data/2.5/weather?q=" + Config::CITY_NAME + "&appid=" + Config::WEATHER_API_KEY + "&units=imperial";
+                    std::string json = fetchURL("api.openweathermap.org", path);
+                    m_isRaining = parseIsRaining(json);
+                }
+
+                for (int i = 0; i < Config::WEATHER_UPDATE_INTERVAL_SEC && !m_stopWeatherThread; ++i) {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                }
+            }
+        });
+    }
+
     void scanPlaylist() {
         m_playlist.clear();
 
@@ -337,7 +435,6 @@ private:
             return false;
         }
 
-        // Attempt loading into memory buffer for direct PCM analysis
         m_analysisLoaded = m_analysisBuffer.loadFromFile(path);
 
         m_music.setLooping(false);
@@ -422,6 +519,16 @@ private:
     }
 
     void updateAnimation(float dt) {
+        // --- DYNAMIC SPRITE SHEET TEXTURE SWAPPER ---
+        bool currentRainState = m_isRaining.load();
+        if (currentRainState != m_showingRainState) {
+            m_showingRainState = currentRainState;
+            if (m_sprite) {
+                m_sprite->setTexture(m_showingRainState ? m_rainTexture : m_idleTexture);
+                updateTextureFrame(m_currentFrame);
+            }
+        }
+
         if (m_animClock.getElapsedTime().asSeconds() >= Config::FRAME_TIME_SEC) {
             m_currentFrame = (m_currentFrame + 1) % m_totalFrames;
             updateTextureFrame(m_currentFrame);
@@ -430,6 +537,34 @@ private:
 
         if (m_hasAudio && m_wasPlaying && m_music.getStatus() == sf::Music::Status::Stopped) {
             nextTrack();
+        }
+
+        // --- Rain Particle Generator & Simulator ---
+        if (m_isRaining) {
+            std::uniform_real_distribution<float> posXDist(-20.0f, static_cast<float>(m_window.getSize().x) + 40.0f);
+            std::uniform_real_distribution<float> lenDist(10.0f, 18.0f);
+            std::uniform_real_distribution<float> speedDist(350.0f, 520.0f);
+
+            for (int i = 0; i < 2; ++i) {
+                RainDrop drop;
+                drop.position = { posXDist(m_rng), -20.0f };
+                drop.length   = lenDist(m_rng);
+                drop.speed    = speedDist(m_rng);
+                drop.alpha    = 220.0f;
+                m_raindrops.push_back(drop);
+            }
+        }
+
+        // Update Rain Drop Physics
+        for (auto it = m_raindrops.begin(); it != m_raindrops.end(); ) {
+            it->position.y += it->speed * dt;
+            it->position.x -= it->speed * 0.12f * dt;
+
+            if (it->position.y > static_cast<float>(m_window.getSize().y) + 30.0f) {
+                it = m_raindrops.erase(it);
+            } else {
+                ++it;
+            }
         }
 
         // Real-Time Audio Spectrum Analysis & Beat Pulse Processing
@@ -456,7 +591,7 @@ private:
                 }
 
                 float rms = (count > 0) ? std::sqrt(static_cast<float>(sumSquare / count)) : 0.0f;
-                m_audioEnergy = m_audioEnergy * 0.7f + rms * 0.3f; // Smooth envelope
+                m_audioEnergy = m_audioEnergy * 0.7f + rms * 0.3f;
 
                 m_beatCooldown -= dt;
                 if (rms > 0.04f && rms > m_audioEnergy * 1.1f && m_beatCooldown <= 0.0f) {
@@ -464,7 +599,6 @@ private:
                     m_beatCooldown = 0.28f;
                 }
             } else {
-                // Procedural Rhythm Pulse Engine Fallback (~120 BPM)
                 m_rhythmTimer += dt;
                 m_audioEnergy = 0.15f + 0.12f * std::sin(m_rhythmTimer * 12.566f);
 
@@ -476,7 +610,6 @@ private:
             }
 
             if (isBeatDetected) {
-                // Restricted 4-color palette: White, Pink, Green, Yellow
                 static const sf::Color STAR_PALETTE[] = {
                     sf::Color(255, 255, 255), // Pure White
                     sf::Color(255, 170, 200), // Pastel Pink
@@ -515,7 +648,7 @@ private:
         // Update Susuwatari Physics & Morph Logic
         for (auto it = m_sootSprites.begin(); it != m_sootSprites.end(); ) {
             it->position += it->velocity * dt;
-            it->velocity.y += 35.0f * dt; // Soft buoyancy / gravity
+            it->velocity.y += 35.0f * dt;
             it->velocity.x += std::sin(it->wigglePhase * 4.0f) * 20.0f * dt;
             it->wigglePhase += dt * 5.0f;
 
@@ -566,7 +699,6 @@ private:
 
                 m_sprite->setScale({squishX, squishY});
             } else if (m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
-                // Dance to the beat using audio RMS energy
                 float bopScaleY = Config::SCALE_FACTOR * (1.0f - 0.12f * m_audioEnergy);
                 float bopScaleX = Config::SCALE_FACTOR * (1.0f + 0.08f * m_audioEnergy);
                 m_sprite->setScale({bopScaleX, bopScaleY});
@@ -605,9 +737,8 @@ private:
     }
 
     void drawSootSprite(const SootSprite& soot) {
-        float lifeProgress = 1.0f - (soot.lifetime / soot.maxLifetime); // 0.0 (birth) to 1.0 (death)
+        float lifeProgress = 1.0f - (soot.lifetime / soot.maxLifetime);
 
-        // --- 1. RENDER OPAQUE SOOT SPRITE (First 40% of lifetime) ---
         if (lifeProgress < 0.4f) {
             sf::Color bodyColor(20, 20, 20, 255);
             sf::Color eyeWhite(255, 255, 255, 255);
@@ -661,24 +792,22 @@ private:
             rightPupil.setPosition(rightEyePos + pupilDir);
             rightPupil.setFillColor(eyePupil);
             m_window.draw(rightPupil);
-        } 
-        // --- 2. RENDER CHUNKY HEXAGON STAR (Inner radius increased for a thicker center) ---
-        else {
-            float starScaleProgress = (lifeProgress - 0.4f) / 0.6f; // 0.0 to 1.0
+        } else {
+            float starScaleProgress = (lifeProgress - 0.4f) / 0.6f;
             float starSize = soot.size * (1.2f * (1.0f - starScaleProgress));
             if (starSize <= 0.5f) return;
 
             sf::Color starCol = soot.starColor;
-            starCol.a = 255; // 100% OPAQUE to prevent Windows Chroma Key purple background blending
+            starCol.a = 255;
 
-            constexpr std::size_t STAR_POINTS = 12; // 6-pointed star
+            constexpr std::size_t STAR_POINTS = 12;
             sf::ConvexShape star(STAR_POINTS);
 
             float outerRadius = starSize * 1.15f;
-            float innerRadius = starSize * 0.78f; // Increased from 0.5f to 0.78f for a chunky, less pointy center
+            float innerRadius = starSize * 0.78f;
 
             for (std::size_t i = 0; i < STAR_POINTS; ++i) {
-                float angle = i * 3.14159265f / 6.0f - 1.5707963f; // 30 degrees per vertex
+                float angle = i * 3.14159265f / 6.0f - 1.5707963f;
                 float r     = (i % 2 == 0) ? outerRadius : innerRadius;
                 star.setPoint(i, {std::cos(angle) * r, std::sin(angle) * r});
             }
@@ -697,6 +826,11 @@ private:
             if (const auto* keyPressed = event->getIf<sf::Event::KeyPressed>()) {
                 if (keyPressed->scancode == sf::Keyboard::Scan::Escape) {
                     m_window.close();
+                }
+                // Debug Toggle: Press 'R' to toggle rain mode and umbrella sprite
+                if (keyPressed->scancode == sf::Keyboard::Scan::R) {
+                    m_isRaining = !m_isRaining;
+                    std::cout << "[Debug] Rain toggled: " << (m_isRaining ? "ON" : "OFF") << std::endl;
                 }
             }
 
@@ -747,6 +881,15 @@ private:
             m_window.draw(*m_sprite);
         }
 
+        // Draw Rain Drops
+        for (const auto& drop : m_raindrops) {
+            sf::RectangleShape line({1.5f, drop.length});
+            line.setPosition(drop.position);
+            line.setFillColor(sf::Color(180, 210, 255, 255));
+            line.setRotation(sf::degrees(7.0f));
+            m_window.draw(line);
+        }
+
         // Draw Susuwatari (Soot Sprites / Hexagon Stars)
         for (const auto& soot : m_sootSprites) {
             drawSootSprite(soot);
@@ -784,7 +927,10 @@ private:
     }
 
     sf::RenderWindow           m_window;
-    sf::Texture                m_texture;
+    sf::Texture                m_idleTexture;
+    sf::Texture                m_rainTexture;
+    bool                       m_hasRainTexture    = false;
+    bool                       m_showingRainState  = false;
     std::optional<sf::Sprite>  m_sprite;
 
     sf::Font                   m_font;
@@ -803,7 +949,12 @@ private:
     bool                       m_analysisLoaded = false;
     float                      m_audioEnergy    = 0.0f;
     float                      m_beatCooldown   = 0.0f;
-    float                      m_rhythmTimer    = 0.0f; // Rhythm pulse clock fallback
+    float                      m_rhythmTimer    = 0.0f;
+
+    // Weather Sync State
+    std::thread                m_weatherThread;
+    std::atomic<bool>          m_isRaining{false};
+    std::atomic<bool>          m_stopWeatherThread{false};
 
     sf::Clock                  m_animClock;
     sf::Music                  m_music;
@@ -816,6 +967,7 @@ private:
     sf::ConvexShape            m_heartShape;
     std::vector<HeartParticle> m_hearts;
     std::vector<SootSprite>    m_sootSprites;
+    std::vector<RainDrop>      m_raindrops;
 
     sf::CircleShape            m_playBg;
     sf::ConvexShape            m_playIcon;
@@ -841,7 +993,6 @@ private:
 // ============================================================================
 // Program Entry Point
 // ============================================================================
-
 int main() {
     DesktopCompanion app;
 

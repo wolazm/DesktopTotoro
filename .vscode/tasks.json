@@ -19,7 +19,8 @@
           "-lsfml-graphics",
           "-lsfml-window",
           "-lsfml-system",
-          "-lgdi32"
+          "-lgdi32",
+          "-lwininet"
         ],
         "options": {
           "cwd": "${workspaceFolder}"
