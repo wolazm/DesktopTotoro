@@ -73,6 +73,14 @@ struct RainDrop {
     float alpha  = 200.0f;
 };
 
+struct RainSplash {
+    sf::Vector2f position;
+    sf::Vector2f velocity;
+    float lifetime    = 0.18f;
+    float maxLifetime = 0.18f;
+    float size        = 1.5f;
+};
+
 // ============================================================================
 // WinINet Native HTTPS Network Utility
 // ============================================================================
@@ -130,7 +138,7 @@ void applyWin32TransparentStyle(sf::WindowHandle handle, sf::Color keyColor) {
 }
 
 // ============================================================================
-// Image Processing Pipeline
+// Image Processing Pipeline (Edge-Seeded Flood Fill)
 // ============================================================================
 void replaceBackgroundWithChromaKey(sf::Image& image, sf::Color fillKey) {
     const sf::Vector2u size = image.getSize();
@@ -139,7 +147,6 @@ void replaceBackgroundWithChromaKey(sf::Image& image, sf::Color fillKey) {
     std::vector<std::vector<bool>> visited(size.x, std::vector<bool>(size.y, false));
     std::queue<sf::Vector2u> searchQueue;
 
-    // Seed all 4 outer borders of the sprite sheet
     for (unsigned int x = 0; x < size.x; ++x) {
         searchQueue.push({x, 0});
         searchQueue.push({x, size.y - 1});
@@ -212,17 +219,18 @@ public:
             return false;
         }
 
-        // Load Rain Texture (Fallback to idle texture if file missing or conversion fails)
+        // Load Rain Texture
         sf::Image rawRainImage;
-        if (rawRainImage.loadFromFile(Config::RAIN_SPRITE_SHEET_PATH) &&
-            m_rainTexture.loadFromImage(rawRainImage)) {
-            m_hasRainTexture = true;
+        if (rawRainImage.loadFromFile(Config::RAIN_SPRITE_SHEET_PATH)) {
+            replaceBackgroundWithChromaKey(rawRainImage, Config::CHROMA_KEY);
+            if (m_rainTexture.loadFromImage(rawRainImage)) {
+                m_hasRainTexture = true;
+            }
         } else {
             std::cerr << "[Warning] Could not load " << Config::RAIN_SPRITE_SHEET_PATH << ". Using idle texture." << std::endl;
             m_rainTexture = m_idleTexture;
         }
 
-        // Build Playlist from assets/music/ directory or single fallback track
         scanPlaylist();
 
         const sf::Vector2u totalSize = rawIdleImage.getSize();
@@ -256,21 +264,18 @@ public:
         
         updateTextureFrame(0);
 
-        // Load Font for Track Title Marquee Banner
         if (m_font.openFromFile(Config::FONT_PATH)) {
             m_hasFont = true;
         } else {
             std::cerr << "[Warning] Failed to load font from: " << Config::FONT_PATH << std::endl;
         }
 
-        // Load a random audio track at startup if playlist is found
         if (!m_playlist.empty()) {
             std::uniform_int_distribution<size_t> dist(0, m_playlist.size() - 1);
             size_t initialIndex = dist(m_rng);
             loadTrack(initialIndex, false);
         }
 
-        // Center position & button layout
         const float centerPointX = (windowWidth / 2.0f) + 18.0f; 
         const float topPointY    = Config::TOP_PADDING + 22.0f; 
         const float buttonOffset = 42.0f;                        
@@ -355,7 +360,6 @@ public:
         m_heartShape.setPoint(7, {4.0f, -2.0f});
         m_heartShape.setFillColor(sf::Color(255, 105, 180));
 
-        // Start Background Weather Sync Thread
         startWeatherWorker();
 
         return true;
@@ -372,6 +376,24 @@ public:
     }
 
 private:
+    void spawnRainSplash(sf::Vector2f hitPos, float bounceDirX = 0.0f) {
+        std::uniform_int_distribution<int> countDist(2, 4);
+        std::uniform_real_distribution<float> vxDist(-65.0f + bounceDirX, 65.0f + bounceDirX);
+        std::uniform_real_distribution<float> vyDist(-90.0f, -30.0f);
+        std::uniform_real_distribution<float> sizeDist(1.2f, 2.2f);
+
+        int count = countDist(m_rng);
+        for (int i = 0; i < count; ++i) {
+            RainSplash splash;
+            splash.position    = hitPos;
+            splash.velocity    = { vxDist(m_rng), vyDist(m_rng) };
+            splash.size        = sizeDist(m_rng);
+            splash.lifetime    = 0.18f;
+            splash.maxLifetime = 0.18f;
+            m_splashes.push_back(splash);
+        }
+    }
+
     void startWeatherWorker() {
         m_weatherThread = std::thread([this]() {
             while (!m_stopWeatherThread) {
@@ -539,11 +561,11 @@ private:
             nextTrack();
         }
 
-        // --- Rain Particle Generator & Simulator ---
+        // --- Rain Particle Generator & Collision Physics ---
         if (m_isRaining) {
             std::uniform_real_distribution<float> posXDist(-20.0f, static_cast<float>(m_window.getSize().x) + 40.0f);
             std::uniform_real_distribution<float> lenDist(10.0f, 18.0f);
-            std::uniform_real_distribution<float> speedDist(350.0f, 520.0f);
+            std::uniform_real_distribution<float> speedDist(380.0f, 550.0f);
 
             for (int i = 0; i < 2; ++i) {
                 RainDrop drop;
@@ -555,13 +577,67 @@ private:
             }
         }
 
-        // Update Rain Drop Physics
+        float centerX      = static_cast<float>(m_window.getSize().x) / 2.0f;
+        float windowHeight = static_cast<float>(m_window.getSize().y);
+
+        // Update Rain Drop Collisions & Splashes
         for (auto it = m_raindrops.begin(); it != m_raindrops.end(); ) {
             it->position.y += it->speed * dt;
-            it->position.x -= it->speed * 0.12f * dt;
+            it->position.x -= it->speed * 0.12f * dt; // Slant drift
 
-            if (it->position.y > static_cast<float>(m_window.getSize().y) + 30.0f) {
+            bool collided = false;
+
+            // 1. COLLISION WITH LEAF UMBRELLA (Curved Leaf Canopy Surface)
+            if (m_showingRainState) {
+                float leafWidthRadius = 58.0f;
+                float distFromCenter  = it->position.x - (centerX + 5.0f);
+
+                if (std::abs(distFromCenter) <= leafWidthRadius) {
+                    // Parabolic curve equation for leaf canopy
+                    float curveOffset = (distFromCenter / leafWidthRadius) * (distFromCenter / leafWidthRadius) * 14.0f;
+                    float leafSurfaceY = Config::TOP_PADDING + 22.0f + curveOffset;
+
+                    if (it->position.y >= leafSurfaceY) {
+                        spawnRainSplash(it->position, distFromCenter * 0.8f);
+                        collided = true;
+                    }
+                }
+            } 
+            // 2. COLLISION WITH TOTORO'S HEAD / EARS (When idling without umbrella)
+            else {
+                float headWidthRadius = 38.0f;
+                float distFromCenter  = it->position.x - centerX;
+
+                if (std::abs(distFromCenter) <= headWidthRadius) {
+                    float headSurfaceY = Config::TOP_PADDING + 42.0f;
+                    if (it->position.y >= headSurfaceY) {
+                        spawnRainSplash(it->position, distFromCenter * 0.5f);
+                        collided = true;
+                    }
+                }
+            }
+
+            // 3. COLLISION WITH WINDOW BOTTOM (Taskbar Floor)
+            if (!collided && it->position.y >= windowHeight - 6.0f) {
+                spawnRainSplash(it->position, 0.0f);
+                collided = true;
+            }
+
+            if (collided) {
                 it = m_raindrops.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // Update Rain Splash Droplet Dynamics
+        for (auto it = m_splashes.begin(); it != m_splashes.end(); ) {
+            it->position += it->velocity * dt;
+            it->velocity.y += 380.0f * dt; // Splash gravity
+            it->lifetime -= dt;
+
+            if (it->lifetime <= 0.0f) {
+                it = m_splashes.erase(it);
             } else {
                 ++it;
             }
@@ -624,7 +700,6 @@ private:
                 std::uniform_int_distribution<size_t> colorDist(0, 3);
 
                 float windowWidth  = static_cast<float>(m_window.getSize().x);
-                float windowHeight = static_cast<float>(m_window.getSize().y);
                 std::uniform_real_distribution<float> posXDist(15.0f, windowWidth - 15.0f);
 
                 int toSpawn = countDist(m_rng);
@@ -827,7 +902,6 @@ private:
                 if (keyPressed->scancode == sf::Keyboard::Scan::Escape) {
                     m_window.close();
                 }
-                // Debug Toggle: Press 'R' to toggle rain mode and umbrella sprite
                 if (keyPressed->scancode == sf::Keyboard::Scan::R) {
                     m_isRaining = !m_isRaining;
                     std::cout << "[Debug] Rain toggled: " << (m_isRaining ? "ON" : "OFF") << std::endl;
@@ -888,6 +962,15 @@ private:
             line.setFillColor(sf::Color(180, 210, 255, 255));
             line.setRotation(sf::degrees(7.0f));
             m_window.draw(line);
+        }
+
+        // Draw Rain Splashes (Bouncing Droplets)
+        for (const auto& splash : m_splashes) {
+            sf::CircleShape dot(splash.size);
+            dot.setOrigin({splash.size, splash.size});
+            dot.setPosition(splash.position);
+            dot.setFillColor(sf::Color(220, 240, 255, 255));
+            m_window.draw(dot);
         }
 
         // Draw Susuwatari (Soot Sprites / Hexagon Stars)
@@ -968,6 +1051,7 @@ private:
     std::vector<HeartParticle> m_hearts;
     std::vector<SootSprite>    m_sootSprites;
     std::vector<RainDrop>      m_raindrops;
+    std::vector<RainSplash>    m_splashes;
 
     sf::CircleShape            m_playBg;
     sf::ConvexShape            m_playIcon;
