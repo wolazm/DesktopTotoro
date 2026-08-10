@@ -25,14 +25,14 @@ namespace fs = std::filesystem;
 // ============================================================================
 namespace Config {
     const std::string SPRITE_SHEET_PATH       = "assets/animations/totoro_idle.png"; 
-    const std::string RAIN_SPRITE_SHEET_PATH  = "assets/animations/totoro_rain.png"; // Rain sprite sheet
-    const std::string MUSIC_DIR               = "assets/music/";            // Folder to scan for track files
-    const std::string SINGLE_AUDIO_FALLBACK   = "assets/studio_ghibli.mp3"; // Fallback single track
-    const std::string FONT_PATH               = "assets/fonts/Comfortaa.ttf"; // Primary font path
+    const std::string RAIN_SPRITE_SHEET_PATH  = "assets/animations/totoro_rain.png"; 
+    const std::string MUSIC_DIR               = "assets/music/";            
+    const std::string SINGLE_AUDIO_FALLBACK   = "assets/studio_ghibli.mp3"; 
+    const std::string FONT_PATH               = "assets/fonts/Comfortaa.ttf"; 
     const sf::Color CHROMA_KEY                = sf::Color(255, 0, 255);     
     
     // Weather API Settings
-    const std::string WEATHER_API_KEY         = "YOUR_OPENWEATHERMAP_API_KEY"; // Replace with your OpenWeatherMap key
+    const std::string WEATHER_API_KEY         = "YOUR_OPENWEATHERMAP_API_KEY"; 
     const std::string CITY_NAME               = "Austin,US";
     constexpr int WEATHER_UPDATE_INTERVAL_SEC = 900; // Poll weather every 15 minutes
     
@@ -42,17 +42,23 @@ namespace Config {
     constexpr float SCALE_FACTOR              = 0.5f;  
     constexpr float TOP_PADDING               = 45.0f; 
     constexpr unsigned int TARGET_FPS         = 60;    
-    constexpr float SCROLL_SPEED              = 45.0f; // Marquee text speed (pixels/sec)
-    constexpr float BOTTOM_ROW_Y_OFFSET       = 16.0f; // Vertical correction for row 2 alignment
+    constexpr float SCROLL_SPEED              = 45.0f; 
+    constexpr float BOTTOM_ROW_Y_OFFSET       = 16.0f; 
 }
 
 // ============================================================================
 // Particle Structures
 // ============================================================================
-struct HeartParticle {
+struct FlowerParticle {
     sf::Vector2f position;
-    float alpha = 255.0f;
-    float scale = 1.0f;
+    float scale       = 0.1f;
+    float maxScale    = 1.0f;
+    float rotation    = 0.0f;
+    float alpha       = 255.0f;
+    float lifetime    = 0.75f;
+    float maxLifetime = 0.75f;
+    sf::Color petalColor{255, 182, 193};  // Cherry Blossom Pink
+    sf::Color centerColor{255, 225, 100}; // Warm Gold
 };
 
 struct SootSprite {
@@ -63,7 +69,7 @@ struct SootSprite {
     float lifetime    = 1.8f;
     float maxLifetime = 1.8f;
     float wigglePhase = 0.0f;
-    sf::Color starColor{255, 255, 255}; // Star candy color
+    sf::Color starColor{255, 255, 255}; 
 };
 
 struct RainDrop {
@@ -147,6 +153,7 @@ void replaceBackgroundWithChromaKey(sf::Image& image, sf::Color fillKey) {
     std::vector<std::vector<bool>> visited(size.x, std::vector<bool>(size.y, false));
     std::queue<sf::Vector2u> searchQueue;
 
+    // Seed all 4 outer borders of the sprite sheet
     for (unsigned int x = 0; x < size.x; ++x) {
         searchQueue.push({x, 0});
         searchQueue.push({x, size.y - 1});
@@ -348,18 +355,6 @@ public:
         m_nextBar.setOrigin({1.25f, 5.5f});
         m_nextBar.setPosition({centerPointX + buttonOffset + 5.0f, topPointY});
 
-        // Heart Particle Shape
-        m_heartShape.setPointCount(8);
-        m_heartShape.setPoint(0, {0.0f, 4.0f});
-        m_heartShape.setPoint(1, {-4.0f, -2.0f});
-        m_heartShape.setPoint(2, {-8.0f, -2.0f});
-        m_heartShape.setPoint(3, {-10.0f, 2.0f});
-        m_heartShape.setPoint(4, {0.0f, 12.0f});
-        m_heartShape.setPoint(5, {10.0f, 2.0f});
-        m_heartShape.setPoint(6, {8.0f, -2.0f});
-        m_heartShape.setPoint(7, {4.0f, -2.0f});
-        m_heartShape.setFillColor(sf::Color(255, 105, 180));
-
         startWeatherWorker();
 
         return true;
@@ -376,6 +371,40 @@ public:
     }
 
 private:
+    void drawFlower(const FlowerParticle& flower) {
+        std::uint8_t a = static_cast<std::uint8_t>(std::clamp(flower.alpha, 0.0f, 255.0f));
+
+        sf::Color petalCol = flower.petalColor;
+        petalCol.a = a;
+
+        sf::Color centerCol = flower.centerColor;
+        centerCol.a = a;
+
+        constexpr int PETAL_COUNT = 5;
+        float petalDistance = 7.0f * flower.scale;
+        float petalRadius   = 6.5f * flower.scale;
+        float centerRadius  = 5.0f * flower.scale;
+
+        // Draw 5 Petals arranged circularly around click origin
+        for (int i = 0; i < PETAL_COUNT; ++i) {
+            float angle = (i * 2.0f * 3.14159f / PETAL_COUNT) + (flower.rotation * 3.14159f / 180.0f);
+            sf::Vector2f petalPos = flower.position + sf::Vector2f(std::cos(angle), std::sin(angle)) * petalDistance;
+
+            sf::CircleShape petal(petalRadius);
+            petal.setOrigin({petalRadius, petalRadius});
+            petal.setPosition(petalPos);
+            petal.setFillColor(petalCol);
+            m_window.draw(petal);
+        }
+
+        // Draw Center Pistil
+        sf::CircleShape center(centerRadius);
+        center.setOrigin({centerRadius, centerRadius});
+        center.setPosition(flower.position);
+        center.setFillColor(centerCol);
+        m_window.draw(center);
+    }
+
     void spawnRainSplash(sf::Vector2f hitPos, float bounceDirX = 0.0f) {
         std::uniform_int_distribution<int> countDist(2, 4);
         std::uniform_real_distribution<float> vxDist(-65.0f + bounceDirX, 65.0f + bounceDirX);
@@ -486,7 +515,29 @@ private:
 
     void triggerPetEffect(sf::Vector2f clickPos) {
         m_squishTimer = 0.25f;
-        m_hearts.push_back({clickPos, 255.0f, 1.2f});
+
+        static const sf::Color PETAL_PALETTE[] = {
+            sf::Color(255, 183, 197), // Cherry Blossom Pink
+            sf::Color(255, 209, 220), // Soft Pastel Pink
+            sf::Color(225, 200, 255), // Gentle Lavender
+            sf::Color(255, 255, 235), // Ivory White
+            sf::Color(255, 218, 185)  // Soft Peach
+        };
+
+        std::uniform_int_distribution<size_t> colorDist(0, 4);
+        std::uniform_real_distribution<float> rotDist(0.0f, 360.0f);
+        std::uniform_real_distribution<float> scaleDist(0.85f, 1.25f);
+
+        FlowerParticle flower;
+        flower.position    = clickPos;
+        flower.petalColor  = PETAL_PALETTE[colorDist(m_rng)];
+        flower.centerColor = sf::Color(255, 225, 100);
+        flower.rotation    = rotDist(m_rng);
+        flower.maxScale    = scaleDist(m_rng);
+        flower.lifetime    = 0.75f;
+        flower.maxLifetime = 0.75f;
+
+        m_flowers.push_back(flower);
     }
 
     void toggleMusic() {
@@ -583,17 +634,16 @@ private:
         // Update Rain Drop Collisions & Splashes
         for (auto it = m_raindrops.begin(); it != m_raindrops.end(); ) {
             it->position.y += it->speed * dt;
-            it->position.x -= it->speed * 0.12f * dt; // Slant drift
+            it->position.x -= it->speed * 0.12f * dt;
 
             bool collided = false;
 
-            // 1. COLLISION WITH LEAF UMBRELLA (Curved Leaf Canopy Surface)
+            // 1. COLLISION WITH LEAF UMBRELLA
             if (m_showingRainState) {
                 float leafWidthRadius = 58.0f;
                 float distFromCenter  = it->position.x - (centerX + 5.0f);
 
                 if (std::abs(distFromCenter) <= leafWidthRadius) {
-                    // Parabolic curve equation for leaf canopy
                     float curveOffset = (distFromCenter / leafWidthRadius) * (distFromCenter / leafWidthRadius) * 14.0f;
                     float leafSurfaceY = Config::TOP_PADDING + 22.0f + curveOffset;
 
@@ -603,7 +653,7 @@ private:
                     }
                 }
             } 
-            // 2. COLLISION WITH TOTORO'S HEAD / EARS (When idling without umbrella)
+            // 2. COLLISION WITH TOTORO'S HEAD / EARS
             else {
                 float headWidthRadius = 38.0f;
                 float distFromCenter  = it->position.x - centerX;
@@ -617,7 +667,7 @@ private:
                 }
             }
 
-            // 3. COLLISION WITH WINDOW BOTTOM (Taskbar Floor)
+            // 3. COLLISION WITH WINDOW BOTTOM
             if (!collided && it->position.y >= windowHeight - 6.0f) {
                 spawnRainSplash(it->position, 0.0f);
                 collided = true;
@@ -633,7 +683,7 @@ private:
         // Update Rain Splash Droplet Dynamics
         for (auto it = m_splashes.begin(); it != m_splashes.end(); ) {
             it->position += it->velocity * dt;
-            it->velocity.y += 380.0f * dt; // Splash gravity
+            it->velocity.y += 380.0f * dt;
             it->lifetime -= dt;
 
             if (it->lifetime <= 0.0f) {
@@ -782,11 +832,26 @@ private:
             }
         }
 
-        for (auto it = m_hearts.begin(); it != m_hearts.end(); ) {
-            it->position.y -= 50.0f * dt;
-            it->alpha -= 350.0f * dt;
-            if (it->alpha <= 0.0f) {
-                it = m_hearts.erase(it);
+        // Update Blooming Flower Physics & Animation
+        for (auto it = m_flowers.begin(); it != m_flowers.end(); ) {
+            it->lifetime -= dt;
+            float progress = 1.0f - (it->lifetime / it->maxLifetime);
+
+            // Pop-bloom scale curve (unfolds rapidly, then settles)
+            float bloomCurve = std::sin(progress * 3.14159f);
+            it->scale = it->maxScale * bloomCurve;
+
+            // Gentle upward drift & slow rotation spin
+            it->position.y -= 28.0f * dt;
+            it->rotation   += 35.0f * dt;
+
+            // Smooth fade out in the second half of animation
+            if (progress > 0.4f) {
+                it->alpha = 255.0f * (1.0f - (progress - 0.4f) / 0.6f);
+            }
+
+            if (it->lifetime <= 0.0f) {
+                it = m_flowers.erase(it);
             } else {
                 ++it;
             }
@@ -964,7 +1029,7 @@ private:
             m_window.draw(line);
         }
 
-        // Draw Rain Splashes (Bouncing Droplets)
+        // Draw Rain Splashes
         for (const auto& splash : m_splashes) {
             sf::CircleShape dot(splash.size);
             dot.setOrigin({splash.size, splash.size});
@@ -982,10 +1047,9 @@ private:
             m_window.draw(*m_trackText);
         }
 
-        for (const auto& heart : m_hearts) {
-            m_heartShape.setPosition(heart.position);
-            m_heartShape.setFillColor(sf::Color(255, 105, 180, static_cast<std::uint8_t>(heart.alpha)));
-            m_window.draw(m_heartShape);
+        // Draw Blooming Flowers
+        for (const auto& flower : m_flowers) {
+            drawFlower(flower);
         }
 
         if (m_isHovered) {
@@ -1047,11 +1111,10 @@ private:
     float                      m_hoverTimer  = 0.0f;
 
     // Particle Overlays
-    sf::ConvexShape            m_heartShape;
-    std::vector<HeartParticle> m_hearts;
-    std::vector<SootSprite>    m_sootSprites;
-    std::vector<RainDrop>      m_raindrops;
-    std::vector<RainSplash>    m_splashes;
+    std::vector<FlowerParticle> m_flowers;
+    std::vector<SootSprite>     m_sootSprites;
+    std::vector<RainDrop>       m_raindrops;
+    std::vector<RainSplash>     m_splashes;
 
     sf::CircleShape            m_playBg;
     sf::ConvexShape            m_playIcon;
