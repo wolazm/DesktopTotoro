@@ -26,6 +26,7 @@ namespace fs = std::filesystem;
 namespace Config {
     const std::string SPRITE_SHEET_PATH       = "assets/animations/totoro_idle.png"; 
     const std::string RAIN_SPRITE_SHEET_PATH  = "assets/animations/totoro_rain.png"; 
+
     const std::string MUSIC_DIR               = "assets/music/";            
     const std::string SINGLE_AUDIO_FALLBACK   = "assets/studio_ghibli.mp3"; 
     const std::string FONT_PATH               = "assets/fonts/Comfortaa.ttf"; 
@@ -33,7 +34,8 @@ namespace Config {
     
     // Weather API Settings
     const std::string WEATHER_API_KEY         = "YOUR_OPENWEATHERMAP_API_KEY"; 
-    const std::string CITY_NAME               = "Austin,US";
+    const std::string CITY_NAME               = "Austin,US";      // API query
+    const std::string DISPLAY_CITY_NAME       = "Austin, TX";    // On-screen display
     constexpr int WEATHER_UPDATE_INTERVAL_SEC = 900; // Poll weather every 15 minutes
     
     constexpr int GRID_COLS                   = 4;     
@@ -124,6 +126,34 @@ bool parseIsRaining(const std::string& json) {
             json.find("\"main\":\"Snow\"") != std::string::npos);
 }
 
+float parseTemperature(const std::string& json) {
+    if (json.empty()) return 82.0f;
+    size_t pos = json.find("\"temp\":");
+    if (pos != std::string::npos) {
+        try {
+            size_t start = pos + 7;
+            size_t end = json.find_first_of(",}", start);
+            return std::stof(json.substr(start, end - start));
+        } catch (...) {}
+    }
+    return 82.0f;
+}
+
+std::string parseWeatherCondition(const std::string& json) {
+    if (json.empty()) return "Sunny";
+    size_t pos = json.find("\"main\":\"");
+    if (pos != std::string::npos) {
+        size_t start = pos + 8;
+        size_t end = json.find("\"", start);
+        if (end != std::string::npos) {
+            std::string mainCond = json.substr(start, end - start);
+            if (mainCond == "Clear") return "Sunny";
+            return mainCond;
+        }
+    }
+    return "Sunny";
+}
+
 // ============================================================================
 // Platform-Specific Utilities (Windows API)
 // ============================================================================
@@ -153,7 +183,6 @@ void replaceBackgroundWithChromaKey(sf::Image& image, sf::Color fillKey) {
     std::vector<std::vector<bool>> visited(size.x, std::vector<bool>(size.y, false));
     std::queue<sf::Vector2u> searchQueue;
 
-    // Seed all 4 outer borders of the sprite sheet
     for (unsigned int x = 0; x < size.x; ++x) {
         searchQueue.push({x, 0});
         searchQueue.push({x, size.y - 1});
@@ -214,7 +243,7 @@ public:
     }
 
     bool initialize() {
-        // Load Idle Texture
+        // --- Load Totoro Textures ---
         sf::Image rawIdleImage;
         if (!rawIdleImage.loadFromFile(Config::SPRITE_SHEET_PATH)) {
             std::cerr << "[Error] Failed to load sprite sheet: " << Config::SPRITE_SHEET_PATH << std::endl;
@@ -226,7 +255,6 @@ public:
             return false;
         }
 
-        // Load Rain Texture
         sf::Image rawRainImage;
         if (rawRainImage.loadFromFile(Config::RAIN_SPRITE_SHEET_PATH)) {
             replaceBackgroundWithChromaKey(rawRainImage, Config::CHROMA_KEY);
@@ -265,10 +293,11 @@ public:
 
         applyWin32TransparentStyle(m_window.getNativeHandle(), Config::CHROMA_KEY);
 
+        // Setup Main Totoro Sprite
         m_sprite.emplace(m_idleTexture);
         m_sprite->setOrigin({static_cast<float>(m_frameWidth) / 2.0f, static_cast<float>(m_frameHeight)});
         m_sprite->setScale({Config::SCALE_FACTOR, Config::SCALE_FACTOR});
-        
+
         updateTextureFrame(0);
 
         if (m_font.openFromFile(Config::FONT_PATH)) {
@@ -371,6 +400,21 @@ public:
     }
 
 private:
+    void updateMarqueeText() {
+        if (!m_hasFont) return;
+
+        int tempF = static_cast<int>(std::round(m_currentTemp.load()));
+        std::string condition = m_weatherCondition;
+
+        std::string rawText = m_trackName + "   |   " + Config::DISPLAY_CITY_NAME + 
+                              "  :  " + std::to_string(tempF) + "\xC2\xB0" + "F  (" + condition + ")";
+
+        m_trackText.emplace(m_font, sf::String::fromUtf8(rawText.begin(), rawText.end()), 18);
+        m_trackText->setFillColor(sf::Color::White);
+        m_trackText->setOutlineColor(sf::Color::Black);
+        m_trackText->setOutlineThickness(1.0f);
+    }
+
     void drawFlower(const FlowerParticle& flower) {
         std::uint8_t a = static_cast<std::uint8_t>(std::clamp(flower.alpha, 0.0f, 255.0f));
 
@@ -385,7 +429,6 @@ private:
         float petalRadius   = 6.5f * flower.scale;
         float centerRadius  = 5.0f * flower.scale;
 
-        // Draw 5 Petals arranged circularly around click origin
         for (int i = 0; i < PETAL_COUNT; ++i) {
             float angle = (i * 2.0f * 3.14159f / PETAL_COUNT) + (flower.rotation * 3.14159f / 180.0f);
             sf::Vector2f petalPos = flower.position + sf::Vector2f(std::cos(angle), std::sin(angle)) * petalDistance;
@@ -397,7 +440,6 @@ private:
             m_window.draw(petal);
         }
 
-        // Draw Center Pistil
         sf::CircleShape center(centerRadius);
         center.setOrigin({centerRadius, centerRadius});
         center.setPosition(flower.position);
@@ -430,6 +472,9 @@ private:
                     std::string path = "/data/2.5/weather?q=" + Config::CITY_NAME + "&appid=" + Config::WEATHER_API_KEY + "&units=imperial";
                     std::string json = fetchURL("api.openweathermap.org", path);
                     m_isRaining = parseIsRaining(json);
+                    m_currentTemp = parseTemperature(json);
+                    m_weatherCondition = parseWeatherCondition(json);
+                    updateMarqueeText();
                 }
 
                 for (int i = 0; i < Config::WEATHER_UPDATE_INTERVAL_SEC && !m_stopWeatherThread; ++i) {
@@ -494,14 +539,8 @@ private:
         m_currentTrackIndex = index;
 
         m_trackName = fs::path(path).stem().string();
-
-        if (m_hasFont) {
-            m_trackText.emplace(m_font, m_trackName, 18);
-            m_trackText->setFillColor(sf::Color::White);
-            m_trackText->setOutlineColor(sf::Color::Black);
-            m_trackText->setOutlineThickness(1.0f);
-            m_textXPos = static_cast<float>(m_window.getSize().x);
-        }
+        updateMarqueeText();
+        m_textXPos = static_cast<float>(m_window.getSize().x);
 
         if (startPlaying) {
             m_music.play();
@@ -596,6 +635,7 @@ private:
         bool currentRainState = m_isRaining.load();
         if (currentRainState != m_showingRainState) {
             m_showingRainState = currentRainState;
+            
             if (m_sprite) {
                 m_sprite->setTexture(m_showingRainState ? m_rainTexture : m_idleTexture);
                 updateTextureFrame(m_currentFrame);
@@ -786,7 +826,7 @@ private:
             }
         }
 
-        // Marquee Running Text Physics
+        // Dual Marquee Running Text Physics
         if (m_hasFont && m_trackText && m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
             m_textXPos -= Config::SCROLL_SPEED * dt;
             float textWidth = m_trackText->getLocalBounds().size.x;
@@ -837,15 +877,12 @@ private:
             it->lifetime -= dt;
             float progress = 1.0f - (it->lifetime / it->maxLifetime);
 
-            // Pop-bloom scale curve (unfolds rapidly, then settles)
             float bloomCurve = std::sin(progress * 3.14159f);
             it->scale = it->maxScale * bloomCurve;
 
-            // Gentle upward drift & slow rotation spin
             it->position.y -= 28.0f * dt;
             it->rotation   += 35.0f * dt;
 
-            // Smooth fade out in the second half of animation
             if (progress > 0.4f) {
                 it->alpha = 255.0f * (1.0f - (progress - 0.4f) / 0.6f);
             }
@@ -969,7 +1006,19 @@ private:
                 }
                 if (keyPressed->scancode == sf::Keyboard::Scan::R) {
                     m_isRaining = !m_isRaining;
+                    m_weatherCondition = m_isRaining.load() ? "Rain" : "Sunny";
+                    updateMarqueeText();
                     std::cout << "[Debug] Rain toggled: " << (m_isRaining ? "ON" : "OFF") << std::endl;
+                }
+                if (keyPressed->scancode == sf::Keyboard::Scan::T) {
+                    m_currentTemp = m_currentTemp.load() - 10.0f;
+                    updateMarqueeText();
+                    std::cout << "[Debug] Temp set to: " << m_currentTemp.load() << "F" << std::endl;
+                }
+                if (keyPressed->scancode == sf::Keyboard::Scan::Y) {
+                    m_currentTemp = m_currentTemp.load() + 10.0f;
+                    updateMarqueeText();
+                    std::cout << "[Debug] Temp set to: " << m_currentTemp.load() << "F" << std::endl;
                 }
             }
 
@@ -1016,6 +1065,8 @@ private:
 
     void render() {
         m_window.clear(Config::CHROMA_KEY);
+
+        // Draw Main Totoro Sprite
         if (m_sprite) {
             m_window.draw(*m_sprite);
         }
@@ -1085,6 +1136,7 @@ private:
     bool                       m_hasFont   = false;
     float                      m_textXPos  = 0.0f;
     std::string                m_trackName;
+    std::string                m_weatherCondition  = "Sunny";
 
     std::vector<std::string>   m_playlist;
     std::vector<size_t>        m_history;
@@ -1098,9 +1150,10 @@ private:
     float                      m_beatCooldown   = 0.0f;
     float                      m_rhythmTimer    = 0.0f;
 
-    // Weather Sync State
+    // Weather Sync & Temperature State
     std::thread                m_weatherThread;
     std::atomic<bool>          m_isRaining{false};
+    std::atomic<float>         m_currentTemp{82.0f}; // Default warm Austin temp
     std::atomic<bool>          m_stopWeatherThread{false};
 
     sf::Clock                  m_animClock;
