@@ -15,6 +15,9 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <ctime>
+#include <iomanip>
+#include <sstream>
 
 #pragma comment(lib, "wininet.lib")
 
@@ -26,6 +29,7 @@ namespace fs = std::filesystem;
 namespace Config {
     const std::string SPRITE_SHEET_PATH       = "assets/animations/totoro_idle.png"; 
     const std::string RAIN_SPRITE_SHEET_PATH  = "assets/animations/totoro_rain.png"; 
+    const std::string CATBUS_SPRITE_PATH      = "assets/animations/catbus_clock.png"; 
 
     const std::string MUSIC_DIR               = "assets/music/";            
     const std::string SINGLE_AUDIO_FALLBACK   = "assets/studio_ghibli.mp3"; 
@@ -34,9 +38,9 @@ namespace Config {
     
     // Weather API Settings
     const std::string WEATHER_API_KEY         = "YOUR_OPENWEATHERMAP_API_KEY"; 
-    const std::string CITY_NAME               = "Austin,US";      // API query
-    const std::string DISPLAY_CITY_NAME       = "Austin, TX";    // On-screen display
-    constexpr int WEATHER_UPDATE_INTERVAL_SEC = 900; // Poll weather every 15 minutes
+    const std::string CITY_NAME               = "Austin,US";      
+    const std::string DISPLAY_CITY_NAME       = "Austin, TX";    
+    constexpr int WEATHER_UPDATE_INTERVAL_SEC = 900; 
     
     constexpr int GRID_COLS                   = 4;     
     constexpr int GRID_ROWS                   = 2;     
@@ -46,7 +50,14 @@ namespace Config {
     constexpr unsigned int TARGET_FPS         = 60;    
     constexpr float SCROLL_SPEED              = 45.0f; 
     constexpr float BOTTOM_ROW_Y_OFFSET       = 16.0f; 
+    constexpr float CATBUS_STANDALONE_WIDTH   = 260.0f; 
 }
+
+enum class PomodoroMode {
+    Clock,
+    Focus,
+    Break
+};
 
 // ============================================================================
 // Particle Structures
@@ -59,8 +70,8 @@ struct FlowerParticle {
     float alpha       = 255.0f;
     float lifetime    = 0.75f;
     float maxLifetime = 0.75f;
-    sf::Color petalColor{255, 182, 193};  // Cherry Blossom Pink
-    sf::Color centerColor{255, 225, 100}; // Warm Gold
+    sf::Color petalColor{255, 182, 193};  
+    sf::Color centerColor{255, 225, 100}; 
 };
 
 struct SootSprite {
@@ -90,8 +101,19 @@ struct RainSplash {
 };
 
 // ============================================================================
-// WinINet Native HTTPS Network Utility
+// Utilities
 // ============================================================================
+std::string getCurrentTimeString() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t nowTime = std::chrono::system_clock::to_time_t(now);
+    std::tm localTime;
+    localtime_s(&localTime, &nowTime);
+
+    std::ostringstream ss;
+    ss << std::put_time(&localTime, "%I:%M %p");
+    return ss.str();
+}
+
 std::string fetchURL(const std::string& host, const std::string& path) {
     HINTERNET hInternet = ::InternetOpenA("TotoroCompanion/1.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
     if (!hInternet) return "";
@@ -154,9 +176,6 @@ std::string parseWeatherCondition(const std::string& json) {
     return "Sunny";
 }
 
-// ============================================================================
-// Platform-Specific Utilities (Windows API)
-// ============================================================================
 void applyWin32TransparentStyle(sf::WindowHandle handle, sf::Color keyColor) {
     HWND hwnd = static_cast<HWND>(handle);
 
@@ -243,7 +262,7 @@ public:
     }
 
     bool initialize() {
-        // --- Load Totoro Textures ---
+        // --- 1. Load Totoro Textures ---
         sf::Image rawIdleImage;
         if (!rawIdleImage.loadFromFile(Config::SPRITE_SHEET_PATH)) {
             std::cerr << "[Error] Failed to load sprite sheet: " << Config::SPRITE_SHEET_PATH << std::endl;
@@ -262,7 +281,6 @@ public:
                 m_hasRainTexture = true;
             }
         } else {
-            std::cerr << "[Warning] Could not load " << Config::RAIN_SPRITE_SHEET_PATH << ". Using idle texture." << std::endl;
             m_rainTexture = m_idleTexture;
         }
 
@@ -284,11 +302,12 @@ public:
                         "Totoro Companion", sf::Style::None);
         m_window.setFramerateLimit(Config::TARGET_FPS);
 
+        int mainX = 0, mainY = 0;
         RECT workArea;
         if (SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0)) {
-            const int posX = workArea.right - static_cast<int>(windowWidth);
-            const int posY = workArea.bottom - static_cast<int>(windowHeight);
-            m_window.setPosition({posX, posY});
+            mainX = workArea.right - static_cast<int>(windowWidth);
+            mainY = workArea.bottom - static_cast<int>(windowHeight);
+            m_window.setPosition({mainX, mainY});
         }
 
         applyWin32TransparentStyle(m_window.getNativeHandle(), Config::CHROMA_KEY);
@@ -302,8 +321,40 @@ public:
 
         if (m_font.openFromFile(Config::FONT_PATH)) {
             m_hasFont = true;
-        } else {
-            std::cerr << "[Warning] Failed to load font from: " << Config::FONT_PATH << std::endl;
+
+            // Setup Catbus Destination Sign Text
+            m_catbusClockText.emplace(m_font, "", 16);
+            m_catbusClockText->setFillColor(sf::Color(255, 235, 170)); 
+            m_catbusClockText->setOutlineColor(sf::Color(20, 10, 5));
+            m_catbusClockText->setOutlineThickness(1.5f);
+        }
+
+        // --- 2. Initialize Standalone Catbus Clock Window ---
+        sf::Image rawCatbusImage;
+        if (rawCatbusImage.loadFromFile(Config::CATBUS_SPRITE_PATH)) {
+            replaceBackgroundWithChromaKey(rawCatbusImage, Config::CHROMA_KEY);
+            if (m_catbusTexture.loadFromImage(rawCatbusImage)) {
+                m_hasCatbusTexture = true;
+
+                const sf::Vector2u catbusSize = m_catbusTexture.getSize();
+                float clockScale = Config::CATBUS_STANDALONE_WIDTH / static_cast<float>(catbusSize.x);
+                float clockHeight = static_cast<float>(catbusSize.y) * clockScale;
+
+                m_clockWindow.create(sf::VideoMode({static_cast<unsigned int>(Config::CATBUS_STANDALONE_WIDTH), 
+                                                    static_cast<unsigned int>(clockHeight)}), 
+                                     "Catbus Clock", sf::Style::None);
+                m_clockWindow.setFramerateLimit(Config::TARGET_FPS);
+                
+                // Position standalone Catbus clock window directly above Totoro window
+                m_clockWindow.setPosition({mainX + static_cast<int>((windowWidth - Config::CATBUS_STANDALONE_WIDTH) / 2.0f), 
+                                           mainY - static_cast<int>(clockHeight) - 10});
+
+                applyWin32TransparentStyle(m_clockWindow.getNativeHandle(), Config::CHROMA_KEY);
+
+                m_catbusSprite.emplace(m_catbusTexture);
+                m_catbusSprite->setScale({clockScale, clockScale});
+                m_catbusSprite->setPosition({0.0f, 0.0f});
+            }
         }
 
         if (!m_playlist.empty()) {
@@ -329,7 +380,7 @@ public:
         m_playIcon.setPoint(1, {0.0f, 8.0f});
         m_playIcon.setPoint(2, {12.0f, 0.0f});
         m_playIcon.setOrigin({4.0f, 0.0f});
-        m_playIcon.setFillColor(sf::Color::White);
+        m_playIcon.setFillColor(sf::Color::White); // Restored to White
         m_playIcon.setPosition({centerPointX, topPointY});
 
         m_pauseBar1.setSize({4.0f, 16.0f});
@@ -413,6 +464,43 @@ private:
         m_trackText->setFillColor(sf::Color::White);
         m_trackText->setOutlineColor(sf::Color::Black);
         m_trackText->setOutlineThickness(1.0f);
+    }
+
+    void updateCatbusSignText(float dt) {
+        if (!m_hasFont || !m_catbusClockText || !m_clockWindow.isOpen()) return;
+
+        std::string displayText;
+
+        if (m_pomodoroMode == PomodoroMode::Clock) {
+            displayText = getCurrentTimeString();
+        } else {
+            if (m_pomodoroRunning && m_pomodoroTimeRemaining > 0.0f) {
+                m_pomodoroTimeRemaining -= dt;
+                if (m_pomodoroTimeRemaining <= 0.0f) {
+                    m_pomodoroTimeRemaining = 0.0f;
+                    m_pomodoroRunning = false;
+                }
+            }
+
+            int totalSec = static_cast<int>(std::ceil(m_pomodoroTimeRemaining));
+            int mins = totalSec / 60;
+            int secs = totalSec % 60;
+
+            std::ostringstream ss;
+            std::string label = (m_pomodoroMode == PomodoroMode::Focus) ? "FOCUS " : "REST ";
+            ss << label << std::setw(2) << std::setfill('0') << mins << ":" 
+               << std::setw(2) << std::setfill('0') << secs;
+            displayText = ss.str();
+        }
+
+        m_catbusClockText->setString(sf::String::fromUtf8(displayText.begin(), displayText.end()));
+
+        sf::FloatRect textBounds = m_catbusClockText->getLocalBounds();
+        m_catbusClockText->setOrigin({textBounds.size.x / 2.0f, textBounds.size.y / 2.0f});
+
+        const float winWidth  = static_cast<float>(m_clockWindow.getSize().x);
+        const float winHeight = static_cast<float>(m_clockWindow.getSize().y);
+        m_catbusClockText->setPosition({winWidth / 2.0f, winHeight * 0.28f});
     }
 
     void drawFlower(const FlowerParticle& flower) {
@@ -631,6 +719,9 @@ private:
     }
 
     void updateAnimation(float dt) {
+        // --- Update Catbus Clock / Pomodoro Sign Text ---
+        updateCatbusSignText(dt);
+
         // --- DYNAMIC SPRITE SHEET TEXTURE SWAPPER ---
         bool currentRainState = m_isRaining.load();
         if (currentRainState != m_showingRainState) {
@@ -999,10 +1090,52 @@ private:
     }
 
     void processEvents(float dt) {
+        // --- 1. Event Loop for Standalone Catbus Clock Window ---
+        if (m_clockWindow.isOpen()) {
+            while (const auto event = m_clockWindow.pollEvent()) {
+                if (const auto* mousePressed = event->getIf<sf::Event::MouseButtonPressed>()) {
+                    if (mousePressed->button == sf::Mouse::Button::Left) {
+                        sf::Vector2f clickPos(static_cast<float>(mousePressed->position.x), 
+                                              static_cast<float>(mousePressed->position.y));
+
+                        float winWidth  = static_cast<float>(m_clockWindow.getSize().x);
+                        float winHeight = static_cast<float>(m_clockWindow.getSize().y);
+
+                        // Bounding box for the wooden destination sign board at the top center of Catbus
+                        sf::FloatRect boardBounds({winWidth * 0.18f, winHeight * 0.10f}, 
+                                                  {winWidth * 0.64f, winHeight * 0.35f});
+
+                        // Cycle Pomodoro / Clock mode ONLY if clicked directly on the wooden board
+                        if (boardBounds.contains(clickPos)) {
+                            if (m_pomodoroMode == PomodoroMode::Clock) {
+                                m_pomodoroMode = PomodoroMode::Focus;
+                                m_pomodoroTimeRemaining = 25.0f * 60.0f;
+                                m_pomodoroRunning = true;
+                            } else if (m_pomodoroMode == PomodoroMode::Focus) {
+                                m_pomodoroMode = PomodoroMode::Break;
+                                m_pomodoroTimeRemaining = 5.0f * 60.0f;
+                                m_pomodoroRunning = true;
+                            } else {
+                                m_pomodoroMode = PomodoroMode::Clock;
+                                m_pomodoroRunning = false;
+                            }
+                        }
+
+                        // Enable native Win32 window dragging anywhere on Catbus
+                        HWND hwndClock = static_cast<HWND>(m_clockWindow.getNativeHandle());
+                        ReleaseCapture();
+                        SendMessage(hwndClock, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                    }
+                }
+            }
+        }
+
+        // --- 2. Event Loop for Main Totoro Window ---
         while (const auto event = m_window.pollEvent()) {
             if (const auto* keyPressed = event->getIf<sf::Event::KeyPressed>()) {
                 if (keyPressed->scancode == sf::Keyboard::Scan::Escape) {
                     m_window.close();
+                    if (m_clockWindow.isOpen()) m_clockWindow.close();
                 }
                 if (keyPressed->scancode == sf::Keyboard::Scan::R) {
                     m_isRaining = !m_isRaining;
@@ -1064,6 +1197,19 @@ private:
     }
 
     void render() {
+        // --- 1. Render Standalone Catbus Clock Window ---
+        if (m_clockWindow.isOpen()) {
+            m_clockWindow.clear(Config::CHROMA_KEY);
+            if (m_catbusSprite && m_hasCatbusTexture) {
+                m_clockWindow.draw(*m_catbusSprite);
+            }
+            if (m_hasFont && m_catbusClockText) {
+                m_clockWindow.draw(*m_catbusClockText);
+            }
+            m_clockWindow.display();
+        }
+
+        // --- 2. Render Main Totoro Companion Window ---
         m_window.clear(Config::CHROMA_KEY);
 
         // Draw Main Totoro Sprite
@@ -1124,12 +1270,23 @@ private:
         m_window.display();
     }
 
-    sf::RenderWindow           m_window;
+    sf::RenderWindow           m_window;      // Main Totoro Companion Window
+    sf::RenderWindow           m_clockWindow; // Standalone Draggable Catbus Window
+    
     sf::Texture                m_idleTexture;
     sf::Texture                m_rainTexture;
     bool                       m_hasRainTexture    = false;
     bool                       m_showingRainState  = false;
     std::optional<sf::Sprite>  m_sprite;
+
+    // Catbus Header Assets & Pomodoro State
+    sf::Texture                m_catbusTexture;
+    bool                       m_hasCatbusTexture  = false;
+    std::optional<sf::Sprite>  m_catbusSprite;
+    std::optional<sf::Text>    m_catbusClockText;
+    PomodoroMode               m_pomodoroMode      = PomodoroMode::Clock;
+    float                      m_pomodoroTimeRemaining = 25.0f * 60.0f;
+    bool                       m_pomodoroRunning   = false;
 
     sf::Font                   m_font;
     std::optional<sf::Text>    m_trackText;
