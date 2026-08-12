@@ -1,129 +1,177 @@
 # Totoro Desktop Companion
 
-A transparent, interactive desktop companion widget for Windows featuring Studio Ghibli's Totoro. Built using **C++17**, **SFML 3**, and native **Win32 API** layered window management.
+A transparent, interactive C++17 desktop companion and utility widget for Windows featuring Studio Ghibli’s Totoro and the Catbus. Built with **SFML 3**, **Win32 Layered Windows**, **WinINet HTTPS networking**, and **OpenWeatherMap API**.
 
 ---
 
-## Overview & Features
+## Overview & Key Features
 
-* **Layered Window Transparency**: Utilizes native Win32 Chroma Keying (`LWA_COLORKEY`) to strip window borders and background frames, rendering a floating desktop overlay.
-* **BFS Flood-Fill Filtering**: Automatically runs a 4-directional Breadth-First Search on startup to replace checkerboard grid backgrounds with a magenta key mask while preserving Totoro's white belly, eyes, and inner outlines.
-* **Smooth OS Dragging**: Relays mouse drag events directly to the Windows OS window manager via `WM_NCLBUTTONDOWN`, ensuring seamless drag-and-drop across transparent pixel regions without losing focus.
-* **Dynamic Grid Animation**: Calculates frame bounds dynamically from image dimensions across a 4x2 grid (8 frames total).
-* **Always-On-Top**: Stays pinned above all active desktop windows.
+* **Dual-Window Architecture**:
+  * **Main Companion Window**: Displays Totoro with dynamic animations, audio visualizer beat effects, weather interactions, and media player controls.
+  * **Catbus Pomodoro Clock Window**: A separate, independently draggable window that displays real-time clock output or operates as a Pomodoro focus/break timer.
+* **Live Weather Integration**: Connects asynchronously to the **OpenWeatherMap API** via native WinINet HTTPS requests to fetch local temperatures and weather conditions, auto-switching Totoro between idle and rain sprite states.
+* **Audio Player & Beat Visualizer**:
+  * Scans `assets/music/` for `.mp3`, `.wav`, `.ogg`, and `.flac` files with random shuffle playback.
+  * Real-time audio energy analysis triggers bouncy animation scaling and spawns Susuwatari (Soot Sprite) particle bursts on beat drops.
+  * Animated marquee text displays current track details alongside live weather conditions.
+* **Interactive Particle Systems**:
+  * **Petting Feedback**: Clicking Totoro triggers a squish animation and spawns multi-colored blooming flower particles.
+  * **Weather Particles**: Realistic raindrops with leaf/umbrella collision dynamics and splash particle mechanics.
+  * **Susuwatari**: Soot sprites that float up and transform into Star Candy (Konpeitō) particles.
+* **Native Win32 Transparency & Dragging**: Uses Chroma Keying (`LWA_COLORKEY`) for borderless transparency and forwards window drag events to the OS via `WM_NCLBUTTONDOWN`.
+* **BFS Flood-Fill Filtering**: Automatically replaces image background artifacts with chroma key masks at runtime while preserving inner white outlines.
 
 ---
 
-## File Structure
+## Project Structure
 
 ```text
 DesktopTotoro/
-├── main.cpp                                     # Source code
-├── Gemini_Generated_Image_dfln8fdfln8fdfln.png  # 4x2 Idle sprite sheet
-├── README.md                                    # Documentation & complete guide
-└── .gitignore                                   # Ignore rules for build artifacts (.exe, .o)
+├── Config.hpp            # Global settings, weather API parameters, and Pomodoro enums
+├── Particles.hpp         # Flower, Soot Sprite, Raindrop, and RainSplash structs
+├── Utils.hpp             # Win32, WinINet, JSON parsing, and flood-fill declarations
+├── Utils.cpp             # Utility implementations (API queries, transparency keying)
+├── DesktopCompanion.hpp  # Main application class declaration and state management
+├── DesktopCompanion.cpp  # Core loop, rendering, audio visualizer, and particle physics
+├── main.cpp              # Application entry point
+├── assets/
+│   ├── animations/
+│   │   ├── totoro_idle.png
+│   │   ├── totoro_rain.png
+│   │   └── catbus_clock.png
+│   ├── fonts/
+│   │   └── Comfortaa.ttf
+│   └── music/            # Drop your custom .mp3 / .wav audio files here
+└── .gitignore            # Build artifact exclusions (.exe, .o, build files)
 ```
 
 ---
 
-## Prerequisites & Setup
-
-Ensure the following tools and libraries are installed on your system:
+## Prerequisites
 
 1. **Operating System**: Windows 10 or Windows 11
-2. **Compiler**: MinGW-w64 (`g++` supporting C++17 or later)
-3. **Graphics Library**: [SFML 3.x](https://www.sfml-dev.org/download.php) (Configured for SFML 3.1.0)
+2. **Compiler**: MinGW-w64 (`g++` C++17 compliant)
+3. **Libraries**: [SFML 3.x](https://www.sfml-dev.org/download.php) (Tested on SFML 3.1.0)
+4. **API Key**: Free [OpenWeatherMap API Key](https://openweathermap.org/) (for live weather updates)
 
 ---
 
-## Build and Compilation Instructions
+## Build & Compilation Instructions
 
-### Step 1: Open Terminal in Project Directory
-Open Command Prompt, PowerShell, or Git Bash inside the directory containing `main.cpp` and `Gemini_Generated_Image_dfln8fdfln8fdfln.png`.
+### Command Line Compilation (MinGW `g++`)
 
-### Step 2: Compile via MinGW-w64 (`g++`)
-Run the compilation command below. Replace `C:/SFML-3.1.0/include` and `C:/SFML-3.1.0/lib` with the actual path to your SFML 3 installation:
+Open terminal in the project root directory and execute:
 
 ```bash
-g++ -std=c++17 main.cpp -o TotoroCompanion.exe \
-  -I"C:/SFML-3.1.0/include" \
-  -L"C:/SFML-3.1.0/lib" \
-  -lsfml-graphics -lsfml-window -lsfml-system -lgdi32 \
-  -static-libgcc -static-libstdc++
+g++ -std=c++17 -g *.cpp -o main.exe \
+  -I. -I./SFML-3.1.0/include \
+  -L./SFML-3.1.0/lib \
+  -static-libgcc -static-libstdc++ \
+  -lsfml-audio -lsfml-graphics -lsfml-window -lsfml-system \
+  -lgdi32 -lwininet
 ```
 
-#### Flag Explanations
-* `-std=c++17`: Required for `std::optional` and SFML 3 C++17 API standards.
-* `-I`: Path to SFML header files.
-* `-L`: Path to SFML compiled libraries.
-* `-lsfml-graphics -lsfml-window -lsfml-system`: Links core SFML modules.
-* `-lgdi32`: Links native Windows GDI library required for `SetLayeredWindowAttributes` window transparency.
-* `-static-libgcc -static-libstdc++`: Statically links C++ runtime dependencies so the app can run without external DLLs.
-
-### Step 3: Run Executable
-```bash
-./TotoroCompanion.exe
-```
+#### Compilation Flag Breakdown
+* `-std=c++17`: Enables C++17 filesystem support and SFML 3 requirements.
+* `*.cpp`: Compiles all source files (`main.cpp`, `DesktopCompanion.cpp`, `Utils.cpp`).
+* `-I. -I./SFML-3.1.0/include`: Adds current directory and SFML header include paths.
+* `-lsfml-audio -lsfml-graphics -lsfml-window -lsfml-system`: Links SFML 3 modules.
+* `-lgdi32`: Win32 GDI library required for `SetLayeredWindowAttributes` transparency.
+* `-lwininet`: Windows Internet API for HTTPS weather fetching.
 
 ---
 
-## Controls & Usage
+### VS Code Build Task Setup (`.vscode/tasks.json`)
 
-* **Left Click + Drag**: Hold and move anywhere on Totoro's body to drag him across screens.
-* **Escape (ESC)**: Instantly close the companion widget.
-
----
-
-## Configuration & Customization
-
-Modify application parameters directly inside `namespace Config` at the top of `main.cpp`:
-
-* **`FRAME_TIME_SEC`**: Adjust sprite animation switch speed (default: `5.0f` seconds).
-* **`SCALE_FACTOR`**: Adjust widget size (default: `0.5f` for 50% scale; change to `0.35f` for smaller displays).
-* **`CHROMA_KEY`**: Set transparency keying color (default: Magenta `RGB(255, 0, 255)`).
-
----
-
-## Git & GitHub Setup Guide
-
-### Initial Repository Connection
-```bash
-# Initialize local repo
-git init
-
-# Stage and commit files
-git add .
-git commit -m "Initial commit: Totoro Desktop Companion"
-
-# Rename branch to main
-git branch -M main
-
-# Link remote repo
-git remote add origin [https://github.com/wolazm/DesktopTotoro.git](https://github.com/wolazm/DesktopTotoro.git)
-
-# Pull remote files if GitHub generated a default README
-git pull origin main --allow-unrelated-histories
-```
-
-> **Vim Editor Fix**: If `git pull` triggers a command-line Vim screen (`MERGE_MSG`), press `Esc`, type `:wq`, and press `Enter` to write and exit.
-
-```bash
-# Push code to GitHub
-git push -u origin main
-```
-
-### Daily Workflow Commands
-To push future updates:
-```bash
-git add .
-git commit -m "Update documentation and project files"
-git push origin main
+```json
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "type": "shell",
+            "label": "Build Totoro Companion",
+            "command": "D:/mingw64/bin/g++.exe",
+            "args": [
+                "-std=c++17",
+                "-g",
+                "${workspaceFolder}/*.cpp",
+                "-o",
+                "${workspaceFolder}/main.exe",
+                "-I${workspaceFolder}",
+                "-I${workspaceFolder}/SFML-3.1.0/include",
+                "-L${workspaceFolder}/SFML-3.1.0/lib",
+                "-static-libgcc",
+                "-static-libstdc++",
+                "-lsfml-audio",
+                "-lsfml-graphics",
+                "-lsfml-window",
+                "-lsfml-system",
+                "-lgdi32",
+                "-lwininet"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            }
+        }
+    ]
+}
 ```
 
 ---
 
-## Troubleshooting & Common Fixes
+## Environment & DLL Configuration
 
-1. **`sf::Sprite` Compilation Errors**: SFML 3 deleted the default `sf::Sprite()` constructor. The project wraps `sf::Sprite` inside `std::optional<sf::Sprite>` to delay initialization until the texture finishes loading.
-2. **Git Push Rejected (`[rejected] main -> main (fetch first)`)**: Run `git pull origin main --allow-unrelated-histories`, exit the Vim merge message using `:wq`, and re-run `git push origin main`.
-3. **Black Box Around Character**: Ensure `gdi32` is linked in your build command (`-lgdi32`).
+To run `main.exe` without copying SFML and MinGW DLL files into your project folder, add their directories to your Windows User `PATH` via PowerShell:
+
+```powershell
+[Environment]::SetEnvironmentVariable("Path", "D:\mingw64\bin;D:\DesktopTotoro\SFML-3.1.0\bin;" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")
+```
+
+*(Restart VS Code or terminal windows after running this command to apply changes).*
+
+---
+
+## Controls & Interaction Guide
+
+* **Left Click + Drag**: Drag Totoro or the Catbus window anywhere across your screens.
+* **Click Totoro**: Trigger squish animation and spawn blooming flower particles.
+* **Hover Over Totoro**: Displays audio media controls (Play/Pause, Previous, Next).
+* **Click Catbus Sign**: Toggle Pomodoro Timer modes:
+  * **Mode 1**: Real-time Digital Clock (`hh:mm AM/PM`)
+  * **Mode 2**: Focus Timer (`FOCUS 25:00`)
+  * **Mode 3**: Break Timer (`REST 05:00`)
+* **Keyboard Hotkeys**:
+  * **`R`**: Toggle manual rain state on/off.
+  * **`T`**: Manual weather debug: Decrement temperature by `-10°F`.
+  * **`Y`**: Manual weather debug: Increment temperature by `+10°F`.
+  * **`ESC`**: Exit application.
+
+---
+
+## Configuration (`Config.hpp`)
+
+Customize default parameters inside `Config.hpp`:
+
+```cpp
+namespace Config {
+    // OpenWeatherMap Configuration
+    const std::string WEATHER_API_KEY   = "YOUR_OPENWEATHERMAP_API_KEY"; 
+    const std::string CITY_NAME         = "Austin,US";      
+    const std::string DISPLAY_CITY_NAME = "Austin, TX";    
+    constexpr int WEATHER_UPDATE_INTERVAL_SEC = 900; // Polls every 15 mins
+
+    // Sprite & Window Settings
+    constexpr float FRAME_TIME_SEC      = 5.0f;  
+    constexpr float SCALE_FACTOR        = 0.5f;  
+    const sf::Color CHROMA_KEY          = sf::Color(255, 0, 255); // Magenta
+}
+```
+
+---
+
+## Troubleshooting
+
+1. **Undefined Reference Linker Errors**: Ensure `*.cpp` is specified in your build command so `Utils.cpp` and `DesktopCompanion.cpp` are compiled alongside `main.cpp`.
+2. **Missing DLL Error (`0xC0000135`)**: Ensure `D:\mingw64\bin` and `SFML-3.1.0\bin` are added to your Windows `PATH` environment variable, or run the app via a local batch script (`run.bat`).
+3. **Weather Temperature Stuck at 82°F**: Newly generated OpenWeatherMap API keys take up to 30–60 minutes to activate on their servers. Verify that `Config::CITY_NAME` uses no unencoded spaces (e.g., `"Austin,US"`).
