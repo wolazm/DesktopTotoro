@@ -1,0 +1,131 @@
+#pragma once
+#include <SFML/Graphics.hpp>
+#include <SFML/Audio.hpp>
+#include <vector>
+#include <string>
+#include <optional>
+#include <random>
+#include <thread>
+#include <atomic>
+
+#include "Config.hpp"
+#include "Particles.hpp"
+
+// ============================================================================
+// Desktop Companion Class
+// ============================================================================
+class DesktopCompanion {
+public:
+    DesktopCompanion() = default;
+    ~DesktopCompanion();
+
+    bool initialize();
+    void run();
+
+private:
+    // Rendering & Physics Updates
+    void updateAnimation(float dt);
+    void updateTextureFrame(int frameIndex);
+    void updateMarqueeText();
+    void updateCatbusSignText(float dt);
+
+    // Particle Systems
+    void drawFlower(const FlowerParticle& flower);
+    void drawSootSprite(const SootSprite& soot);
+    void spawnRainSplash(sf::Vector2f hitPos, float bounceDirX = 0.0f);
+    void triggerPetEffect(sf::Vector2f clickPos);
+
+    // Audio & Playlist Management
+    void scanPlaylist();
+    bool loadTrack(size_t index, bool startPlaying);
+    void toggleMusic();
+    void previousTrack();
+    void nextTrack();
+
+    // Event & Network Threads
+    void processEvents(float dt);
+    void startWeatherWorker();
+    void render();
+
+    // SFML Windows
+    sf::RenderWindow           m_window;      // Main Totoro Companion Window
+    sf::RenderWindow           m_clockWindow; // Standalone Draggable Catbus Window
+
+    // Textures & Sprites
+    sf::Texture                m_idleTexture;
+    sf::Texture                m_rainTexture;
+    bool                       m_hasRainTexture   = false;
+    bool                       m_showingRainState = false;
+    std::optional<sf::Sprite>  m_sprite;
+
+    sf::Texture                m_catbusTexture;
+    bool                       m_hasCatbusTexture = false;
+    std::optional<sf::Sprite>  m_catbusSprite;
+    std::optional<sf::Text>    m_catbusClockText;
+
+    // Pomodoro Timer State
+    PomodoroMode               m_pomodoroMode = PomodoroMode::Clock;
+    float                      m_pomodoroTimeRemaining = 25.0f * 60.0f;
+    bool                       m_pomodoroRunning = false;
+
+    // Font & UI Text
+    sf::Font                   m_font;
+    std::optional<sf::Text>    m_trackText;
+    bool                       m_hasFont  = false;
+    float                      m_textXPos = 0.0f;
+    std::string                m_trackName;
+    std::string                m_weatherCondition = "Sunny";
+
+    // Audio Player State
+    std::vector<std::string>   m_playlist;
+    std::vector<size_t>        m_history;
+    size_t                     m_currentTrackIndex = 0;
+    std::mt19937               m_rng{std::random_device{}()};
+
+    sf::SoundBuffer            m_analysisBuffer;
+    bool                       m_analysisLoaded = false;
+    float                      m_audioEnergy    = 0.0f;
+    float                      m_beatCooldown   = 0.0f;
+    float                      m_rhythmTimer    = 0.0f;
+
+    // Weather Sync State
+    std::thread                m_weatherThread;
+    std::atomic<bool>          m_isRaining{false};
+    std::atomic<float>         m_currentTemp{82.0f}; 
+    std::atomic<bool>          m_stopWeatherThread{false};
+
+    sf::Clock                  m_animClock;
+    sf::Music                  m_music;
+    bool                       m_hasAudio    = false;
+    bool                       m_wasPlaying  = false;
+    float                      m_squishTimer = 0.0f;
+    float                      m_hoverTimer  = 0.0f;
+
+    // Active Particle Collections
+    std::vector<FlowerParticle> m_flowers;
+    std::vector<SootSprite>     m_sootSprites;
+    std::vector<RainDrop>       m_raindrops;
+    std::vector<RainSplash>     m_splashes;
+
+    // UI Shapes (Media Control Buttons)
+    sf::CircleShape            m_playBg;
+    sf::ConvexShape            m_playIcon;
+    sf::RectangleShape         m_pauseBar1;
+    sf::RectangleShape         m_pauseBar2;
+
+    sf::CircleShape            m_prevBg;
+    sf::ConvexShape            m_prevTriangle;
+    sf::RectangleShape         m_prevBar;
+
+    sf::CircleShape            m_nextBg;
+    sf::ConvexShape            m_nextTriangle;
+    sf::RectangleShape         m_nextBar;
+
+    bool                       m_isHovered = false;
+
+    // Sprite Sheet Metadata
+    int m_frameWidth   = 0;
+    int m_frameHeight  = 0;
+    int m_currentFrame = 0;
+    int m_totalFrames  = 0;
+};

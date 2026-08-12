@@ -8,7 +8,7 @@
         "args": [
           "-std=c++17",
           "-g",
-          "main.cpp",
+          "*.cpp",
           "-o",
           "main.exe",
           "-I./SFML-3.1.0/include",
