@@ -71,7 +71,8 @@ private:
     void processEvents();
     void startWeatherWorker();
     void startHotkeyWorker();
-    void render();
+    bool isMainWindowAnimating() const;
+    void render(bool redrawMain);
 
     // SFML Windows
     sf::RenderWindow           m_window;      // Main Totoro Companion Window
@@ -175,6 +176,13 @@ private:
     sf::RectangleShape         m_nextBar;
 
     bool                       m_isHovered = false;
+
+    // Redraw Tracking (skip GPU work for frames where nothing visible changed)
+    bool                       m_mainDirty        = true;  // One-off change needs a redraw
+    bool                       m_clockDirty       = true;  // Catbus sign text changed
+    bool                       m_wasAnimating     = false; // Draw one settle frame after animation stops
+    bool                       m_prevHovered      = false;
+    bool                       m_prevSourcePlaying = false;
 
     // Sprite Sheet Metadata
     int m_frameWidth   = 0;

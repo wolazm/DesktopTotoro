@@ -147,8 +147,6 @@ bool DesktopCompanion::initialize() {
     m_window.create(sf::VideoMode({static_cast<unsigned int>(windowWidth),
                                    static_cast<unsigned int>(windowHeight)}),
                     "Totoro Companion", sf::Style::None);
-    // Only the main window is throttled; limiting both would sleep twice per loop
-    m_window.setFramerateLimit(Config::TARGET_FPS);
 
     // Desktop work area (screen minus taskbar); falls back to the full primary screen
     RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
@@ -255,15 +253,37 @@ void DesktopCompanion::setupMediaControls(float windowWidth) {
 
 /**
  *  Core application execution loop. Runs delta clock and updates subsystems.
+ * Paces itself: full frame rate while something is animating, a low tick rate
+ * with no redraws while idle (redrawing layered windows is the main CPU cost).
  */
 void DesktopCompanion::run() {
     sf::Clock deltaClock;
+    sf::Clock frameClock;
     while (m_window.isOpen()) {
         float dt = deltaClock.restart().asSeconds();
         processEvents();
+        if (!m_window.isOpen()) break;
         updateAnimation(dt);
-        render();
+
+        const bool animating = isMainWindowAnimating();
+        render(animating || m_wasAnimating || m_mainDirty);
+        m_wasAnimating = animating;
+
+        const float tickRate = static_cast<float>(animating ? Config::TARGET_FPS : Config::IDLE_TICK_HZ);
+        const sf::Time remaining = sf::seconds(1.0f / tickRate) - frameClock.getElapsedTime();
+        if (remaining > sf::Time::Zero) sf::sleep(remaining);
+        frameClock.restart();
     }
+}
+
+/**
+ *  True while anything in the main window moves from frame to frame.
+ */
+bool DesktopCompanion::isMainWindowAnimating() const {
+    return m_musicActive || m_isRaining || m_squishTimer > 0.0f ||
+           (m_trackText && m_sourcePlaying) ||
+           !m_flowers.empty() || !m_sootSprites.empty() ||
+           !m_raindrops.empty() || !m_splashes.empty();
 }
 
 // =============================================================================
@@ -326,6 +346,7 @@ void DesktopCompanion::updateCatbusSignText() {
 
     if (displayText == m_catbusSignString) return;
     m_catbusSignString = displayText;
+    m_clockDirty = true;
 
     m_catbusClockText->setString(sf::String::fromUtf8(displayText.begin(), displayText.end()));
 
@@ -1002,6 +1023,13 @@ void DesktopCompanion::updateAnimation(float dt) {
         }
         return flower.lifetime <= 0.0f;
     });
+
+    // One-off UI changes that need a redraw even while nothing is animating
+    if (m_isHovered != m_prevHovered || m_sourcePlaying != m_prevSourcePlaying) {
+        m_mainDirty = true;
+    }
+    m_prevHovered       = m_isHovered;
+    m_prevSourcePlaying = m_sourcePlaying;
 }
 
 // =============================================================================
@@ -1025,6 +1053,7 @@ void DesktopCompanion::updateTextureFrame(int frameIndex) {
 
     float yOffset = (row == 1) ? Config::BOTTOM_ROW_Y_OFFSET : 0.0f;
     m_sprite->setPosition({windowWidth / 2.0f, windowHeight + yOffset});
+    m_mainDirty = true;
 }
 
 /**
@@ -1257,15 +1286,18 @@ void DesktopCompanion::processEvents() {
 // =============================================================================
 
 /**
- *  Renders all visual components across both SFML windows.
+ *  Renders the windows whose contents changed. Layered windows keep their last
+ * frame on screen, so skipping a redraw is invisible to the user.
+ * @param redrawMain Whether the Totoro window needs a new frame.
  */
-void DesktopCompanion::render() {
+void DesktopCompanion::render(bool redrawMain) {
     if (!m_window.isOpen()) return;
 
     // -------------------------------------------------------------------------
-    // 1. Render Catbus Window
+    // 1. Render Catbus Window (only when the sign text changes)
     // -------------------------------------------------------------------------
-    if (m_clockWindow.isOpen()) {
+    if (m_clockWindow.isOpen() && m_clockDirty) {
+        m_clockDirty = false;
         m_clockWindow.clear(Config::CHROMA_KEY);
         if (m_catbusSprite) {
             m_clockWindow.draw(*m_catbusSprite);
@@ -1279,6 +1311,8 @@ void DesktopCompanion::render() {
     // -------------------------------------------------------------------------
     // 2. Render Primary Totoro Companion Window
     // -------------------------------------------------------------------------
+    if (!redrawMain) return;
+    m_mainDirty = false;
     m_window.clear(Config::CHROMA_KEY);
 
     // Draw active Totoro sprite

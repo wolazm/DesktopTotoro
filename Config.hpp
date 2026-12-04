@@ -28,7 +28,8 @@ namespace Config {
     constexpr float FRAME_TIME_SEC            = 5.0f;
     constexpr float SCALE_FACTOR              = 0.5f;
     constexpr float TOP_PADDING               = 45.0f;
-    constexpr unsigned int TARGET_FPS         = 60;
+    constexpr unsigned int TARGET_FPS         = 60; // While anything is animating
+    constexpr unsigned int IDLE_TICK_HZ       = 30; // Input/audio polling rate while idle (no redraws)
     constexpr float SCROLL_SPEED              = 45.0f;
     constexpr float BOTTOM_ROW_Y_OFFSET       = 16.0f;
     constexpr float CATBUS_STANDALONE_WIDTH   = 260.0f;
