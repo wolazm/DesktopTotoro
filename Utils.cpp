@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <iterator>
 #include <vector>
 
 std::string getCurrentTimeString() {
@@ -90,6 +91,81 @@ std::string parseWeatherCondition(const std::string& json) {
         }
     }
     return "Sunny";
+}
+
+void sendMediaKey(MediaKey key) {
+    WORD vk = VK_MEDIA_PLAY_PAUSE;
+    if (key == MediaKey::Next)     vk = VK_MEDIA_NEXT_TRACK;
+    if (key == MediaKey::Previous) vk = VK_MEDIA_PREV_TRACK;
+
+    INPUT inputs[2] = {};
+    inputs[0].type   = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = vk;
+    inputs[1]            = inputs[0];
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, inputs, sizeof(INPUT));
+}
+
+namespace {
+    std::string toUtf8(const std::wstring& wide) {
+        if (wide.empty()) return "";
+        int size = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+        std::string utf8(size, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), utf8.data(), size, nullptr, nullptr);
+        return utf8;
+    }
+
+    std::wstring processExeName(HWND hwnd) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process) return L"";
+
+        wchar_t path[MAX_PATH];
+        DWORD length = MAX_PATH;
+        std::wstring name;
+        if (QueryFullProcessImageNameW(process, 0, path, &length)) {
+            name.assign(path, length);
+            name = name.substr(name.find_last_of(L"\\/") + 1);
+        }
+        CloseHandle(process);
+        return name;
+    }
+
+    struct NowPlayingSearch {
+        std::wstring spotify; // Highest priority
+        std::wstring youtube;
+    };
+
+    BOOL CALLBACK collectNowPlaying(HWND hwnd, LPARAM param) {
+        auto* search = reinterpret_cast<NowPlayingSearch*>(param);
+        if (!IsWindowVisible(hwnd)) return TRUE;
+
+        wchar_t buffer[512];
+        int length = GetWindowTextW(hwnd, buffer, static_cast<int>(std::size(buffer)));
+        if (length <= 0) return TRUE;
+        const std::wstring title(buffer, length);
+
+        // Browser tab: "Song - YouTube - Google Chrome" / "Song - YouTube Music - ..."
+        const std::size_t youtubePos = title.find(L" - YouTube");
+        if (search->youtube.empty() && youtubePos != std::wstring::npos && youtubePos > 0) {
+            search->youtube = title.substr(0, youtubePos);
+            return TRUE;
+        }
+
+        // Spotify shows "Artist - Song" while playing and "Spotify ..." when paused
+        if (search->spotify.empty() && title.rfind(L"Spotify", 0) != 0 &&
+            _wcsicmp(processExeName(hwnd).c_str(), L"Spotify.exe") == 0) {
+            search->spotify = title;
+        }
+        return TRUE;
+    }
+}
+
+std::string getNowPlayingTitle() {
+    NowPlayingSearch search;
+    EnumWindows(collectNowPlaying, reinterpret_cast<LPARAM>(&search));
+    return toUtf8(!search.spotify.empty() ? search.spotify : search.youtube);
 }
 
 void applyWin32TransparentStyle(sf::WindowHandle handle, sf::Color keyColor) {

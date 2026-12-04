@@ -12,6 +12,7 @@
 
 #include "Config.hpp"
 #include "Particles.hpp"
+#include "AudioMonitor.hpp"
 
 // Weather snapshot produced by the background worker and consumed on the main thread
 struct WeatherReport {
@@ -58,6 +59,14 @@ private:
     void previousTrack();
     void nextTrack();
 
+    // Media Controls (route to System media keys or the Local player)
+    void mediaPlayPause();
+    void mediaNext();
+    void mediaPrevious();
+    void toggleMusicSource();
+    void updateSystemAudio(float dt);
+    std::string currentTrackLabel() const;
+
     // Event & Background Threads
     void processEvents();
     void startWeatherWorker();
@@ -90,7 +99,7 @@ private:
     std::optional<sf::Text>    m_trackText;
     bool                       m_hasFont  = false;
     float                      m_textXPos = 0.0f;
-    std::string                m_trackName;
+    std::string                m_localTrackName;  // Current file in the Local playlist
 
     // Audio Player State
     std::vector<std::string>   m_playlist;
@@ -103,6 +112,17 @@ private:
     std::atomic<float>         m_audioRms{0.0f};
     float                      m_audioEnergy    = 0.0f;
     float                      m_beatCooldown   = 0.0f;
+
+    // System Audio (any app) & Music Source Routing
+    SystemAudioMonitor         m_systemAudio;
+    MusicSource                m_musicSource = MusicSource::System;
+    bool                       m_systemAudioActive = false; // Sustained sound from any app
+    float                      m_systemSoundTime   = 0.0f;
+    float                      m_systemSilenceTime = 0.0f;
+    float                      m_nowPlayingTimer   = 0.0f;
+    std::string                m_nowPlayingTitle;           // From Spotify / YouTube window titles
+    bool                       m_sourcePlaying     = false; // Active source is playing (marquee + pause icon)
+    bool                       m_musicActive       = false; // Any music audible (drives visual effects)
 
     // Weather State (main thread only)
     bool                       m_isRaining = false;

@@ -25,9 +25,10 @@ namespace {
 
     // Global hotkey ids; each doubles as its bit position in m_pendingHotkeys
     enum HotkeyId : int {
-        HOTKEY_PLAY_PAUSE = 1,
-        HOTKEY_NEXT       = 2,
-        HOTKEY_PREVIOUS   = 3
+        HOTKEY_PLAY_PAUSE    = 1,
+        HOTKEY_NEXT          = 2,
+        HOTKEY_PREVIOUS      = 3,
+        HOTKEY_TOGGLE_SOURCE = 4
     };
 
     // Removes every element matching pred (single O(n) pass instead of repeated erase)
@@ -214,6 +215,8 @@ bool DesktopCompanion::initialize() {
     // -------------------------------------------------------------------------
     startWeatherWorker();
     startHotkeyWorker();
+    m_systemAudio.start();
+    updateMarqueeText();
 
     return true;
 }
@@ -275,7 +278,7 @@ void DesktopCompanion::updateMarqueeText() {
 
     int tempF = static_cast<int>(std::round(m_currentTemp));
 
-    std::string rawText = m_trackName + "   |   " + Config::DISPLAY_CITY_NAME +
+    std::string rawText = currentTrackLabel() + "   |   " + Config::DISPLAY_CITY_NAME +
                           "  :  " + std::to_string(tempF) + "\xC2\xB0" + "F  (" + m_weatherCondition + ")";
 
     m_trackText.emplace(m_font, sf::String::fromUtf8(rawText.begin(), rawText.end()), 18);
@@ -457,7 +460,8 @@ void DesktopCompanion::startHotkeyWorker() {
         const struct { int id; unsigned int key; const char* action; } hotkeys[] = {
             { HOTKEY_PLAY_PAUSE, Config::HOTKEY_PLAY_PAUSE, "play/pause" },
             { HOTKEY_NEXT,       Config::HOTKEY_NEXT,       "next track" },
-            { HOTKEY_PREVIOUS,   Config::HOTKEY_PREVIOUS,   "previous track" }
+            { HOTKEY_PREVIOUS,   Config::HOTKEY_PREVIOUS,   "previous track" },
+            { HOTKEY_TOGGLE_SOURCE, Config::HOTKEY_TOGGLE_SOURCE, "switch music source" }
         };
 
         for (const auto& hk : hotkeys) {
@@ -568,7 +572,7 @@ bool DesktopCompanion::loadTrack(size_t index, bool startPlaying) {
     m_hasAudio = true;
     m_currentTrackIndex = index;
 
-    m_trackName = fs::path(path).stem().string();
+    m_localTrackName = fs::path(path).stem().string();
     updateMarqueeText();
     m_textXPos = static_cast<float>(m_window.getSize().x);
 
@@ -677,6 +681,101 @@ void DesktopCompanion::nextTrack() {
 }
 
 // =============================================================================
+// Media Control Routing (System Apps vs Local Player)
+// =============================================================================
+
+/**
+ *  Play/Pause for the active music source.
+ */
+void DesktopCompanion::mediaPlayPause() {
+    if (m_musicSource == MusicSource::System) {
+        sendMediaKey(MediaKey::PlayPause);
+    } else {
+        toggleMusic();
+    }
+}
+
+/**
+ *  Next track for the active music source.
+ */
+void DesktopCompanion::mediaNext() {
+    if (m_musicSource == MusicSource::System) {
+        sendMediaKey(MediaKey::Next);
+    } else {
+        nextTrack();
+    }
+}
+
+/**
+ *  Previous track for the active music source.
+ */
+void DesktopCompanion::mediaPrevious() {
+    if (m_musicSource == MusicSource::System) {
+        sendMediaKey(MediaKey::Previous);
+    } else {
+        previousTrack();
+    }
+}
+
+/**
+ *  Switches controls between other apps (System) and the built-in playlist (Local).
+ * Leaving Local pauses its playback so the two never play over each other.
+ */
+void DesktopCompanion::toggleMusicSource() {
+    if (m_musicSource == MusicSource::Local) {
+        m_musicSource = MusicSource::System;
+        if (m_isPlaying) {
+            m_music.pause();
+            m_wasPlaying = false;
+        }
+    } else {
+        m_musicSource = MusicSource::Local;
+    }
+
+    std::cout << "[Info] Music source: "
+              << (m_musicSource == MusicSource::System ? "System (Spotify/YouTube/any app)" : "Local playlist")
+              << std::endl;
+    updateMarqueeText();
+}
+
+/**
+ *  Marquee label for the active source's current track.
+ */
+std::string DesktopCompanion::currentTrackLabel() const {
+    if (m_musicSource == MusicSource::Local) return m_localTrackName;
+    return m_nowPlayingTitle.empty() ? std::string("Now Playing") : m_nowPlayingTitle;
+}
+
+/**
+ *  Tracks whether any app is producing sound and polls the now-playing title.
+ * Requires ~0.4 s of sustained sound so notification blips don't count as music,
+ * and ~1.5 s of silence before treating playback as stopped.
+ * @param dt Delta time in seconds since last frame.
+ */
+void DesktopCompanion::updateSystemAudio(float dt) {
+    if (m_systemAudio.rms() > Config::SYSTEM_AUDIO_THRESHOLD) {
+        m_systemSoundTime  += dt;
+        m_systemSilenceTime = 0.0f;
+    } else {
+        m_systemSilenceTime += dt;
+        if (m_systemSilenceTime > 1.5f) m_systemSoundTime = 0.0f;
+    }
+    m_systemAudioActive = m_systemSoundTime > 0.4f;
+
+    if (m_musicSource != MusicSource::System) return;
+
+    m_nowPlayingTimer -= dt;
+    if (m_nowPlayingTimer <= 0.0f) {
+        m_nowPlayingTimer = Config::NOW_PLAYING_POLL_SEC;
+        std::string title = getNowPlayingTitle();
+        if (title != m_nowPlayingTitle) {
+            m_nowPlayingTitle = std::move(title);
+            updateMarqueeText();
+        }
+    }
+}
+
+// =============================================================================
 // State & Physics Animation Update Engine
 // =============================================================================
 
@@ -714,6 +813,10 @@ void DesktopCompanion::updateAnimation(float dt) {
 
     // Query the audio device once per frame; reused by update and render
     m_isPlaying = m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing;
+
+    updateSystemAudio(dt);
+    m_sourcePlaying = (m_musicSource == MusicSource::Local) ? m_isPlaying : m_systemAudioActive;
+    m_musicActive   = m_isPlaying || m_systemAudioActive;
 
     const float windowWidth  = static_cast<float>(m_window.getSize().x);
     const float windowHeight = static_cast<float>(m_window.getSize().y);
@@ -786,8 +889,11 @@ void DesktopCompanion::updateAnimation(float dt) {
     // -------------------------------------------------------------------------
     // Audio RMS Beat Detection (Soot Sprite Spawning)
     // -------------------------------------------------------------------------
-    if (m_isPlaying) {
-        const float rms = m_audioRms.load(std::memory_order_relaxed);
+    if (m_musicActive) {
+        // Loopback hears every app (including our own player); fall back to the
+        // local player's tap if system capture is unavailable
+        const float rms = m_systemAudio.isCapturing() ? m_systemAudio.rms()
+                                                      : m_audioRms.load(std::memory_order_relaxed);
         m_audioEnergy = m_audioEnergy * 0.7f + rms * 0.3f; // Smooth energy transition
 
         m_beatCooldown -= dt;
@@ -838,7 +944,7 @@ void DesktopCompanion::updateAnimation(float dt) {
     // -------------------------------------------------------------------------
     // Marquee Scrolling & UI Hover Fading
     // -------------------------------------------------------------------------
-    if (m_trackText && m_isPlaying) {
+    if (m_trackText && m_sourcePlaying) {
         m_textXPos -= Config::SCROLL_SPEED * dt;
         float textWidth = m_trackText->getLocalBounds().size.x;
         if (m_textXPos < -textWidth) {
@@ -873,7 +979,7 @@ void DesktopCompanion::updateAnimation(float dt) {
             float squishX = Config::SCALE_FACTOR * (1.0f + 0.15f * wave);
 
             m_sprite->setScale({squishX, squishY});
-        } else if (m_isPlaying) {
+        } else if (m_musicActive) {
             float bopScaleY = Config::SCALE_FACTOR * (1.0f - 0.12f * m_audioEnergy);
             float bopScaleX = Config::SCALE_FACTOR * (1.0f + 0.08f * m_audioEnergy);
             m_sprite->setScale({bopScaleX, bopScaleY});
@@ -999,9 +1105,10 @@ void DesktopCompanion::processEvents() {
     // Global Media Hotkeys (flagged by the hotkey thread)
     // -------------------------------------------------------------------------
     const unsigned int hotkeys = m_pendingHotkeys.exchange(0);
-    if (hotkeys & (1u << HOTKEY_PLAY_PAUSE)) toggleMusic();
-    if (hotkeys & (1u << HOTKEY_NEXT))       nextTrack();
-    if (hotkeys & (1u << HOTKEY_PREVIOUS))   previousTrack();
+    if (hotkeys & (1u << HOTKEY_PLAY_PAUSE))    mediaPlayPause();
+    if (hotkeys & (1u << HOTKEY_NEXT))          mediaNext();
+    if (hotkeys & (1u << HOTKEY_PREVIOUS))      mediaPrevious();
+    if (hotkeys & (1u << HOTKEY_TOGGLE_SOURCE)) toggleMusicSource();
 
     // -------------------------------------------------------------------------
     // Catbus Clock Window Event Loop
@@ -1069,13 +1176,16 @@ void DesktopCompanion::processEvents() {
 
                 // Media keys while Totoro is focused
                 case sf::Keyboard::Scan::Space:
-                    toggleMusic();
+                    mediaPlayPause();
                     break;
                 case sf::Keyboard::Scan::Right:
-                    nextTrack();
+                    mediaNext();
                     break;
                 case sf::Keyboard::Scan::Left:
-                    previousTrack();
+                    mediaPrevious();
+                    break;
+                case sf::Keyboard::Scan::M:
+                    toggleMusicSource();
                     break;
 
                 // Debug key 'R': toggle manual rain simulation
@@ -1117,15 +1227,15 @@ void DesktopCompanion::processEvents() {
                 m_hoverTimer = 0.5f;
 
                 if (m_playBg.getGlobalBounds().contains(clickPos)) {
-                    toggleMusic();
+                    mediaPlayPause();
                 }
                 else if (m_prevBg.getGlobalBounds().contains(clickPos)) {
-                    previousTrack();
+                    mediaPrevious();
                 }
                 else if (m_nextBg.getGlobalBounds().contains(clickPos)) {
-                    nextTrack();
+                    mediaNext();
                 }
-                else if (m_trackText && m_isPlaying &&
+                else if (m_trackText && m_sourcePlaying &&
                          m_trackText->getGlobalBounds().contains(clickPos)) {
                     // Ignore clicks directly on scrolling text body
                 }
@@ -1212,7 +1322,7 @@ void DesktopCompanion::render() {
     }
 
     // Draw marquee music/weather ticker text
-    if (m_trackText && m_isPlaying) {
+    if (m_trackText && m_sourcePlaying) {
         m_window.draw(*m_trackText);
     }
 
@@ -1228,7 +1338,7 @@ void DesktopCompanion::render() {
         m_window.draw(m_prevBar);
 
         m_window.draw(m_playBg);
-        if (m_isPlaying) {
+        if (m_sourcePlaying) {
             m_window.draw(m_pauseBar1);
             m_window.draw(m_pauseBar2);
         } else {

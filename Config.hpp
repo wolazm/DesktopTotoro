@@ -38,11 +38,22 @@ namespace Config {
     constexpr unsigned int HOTKEY_PLAY_PAUSE  = 'P';
     constexpr unsigned int HOTKEY_NEXT        = 'N';
     constexpr unsigned int HOTKEY_PREVIOUS    = 'B';
+    constexpr unsigned int HOTKEY_TOGGLE_SOURCE = 'M'; // Switch System <-> Local music
+
+    // System audio reacts to any app; anything quieter than this RMS counts as silence
+    constexpr float SYSTEM_AUDIO_THRESHOLD    = 0.01f;
+    constexpr float NOW_PLAYING_POLL_SEC      = 1.0f;
 
     // Pomodoro Durations
     constexpr float FOCUS_DURATION_SEC        = 25.0f * 60.0f;
     constexpr float BREAK_DURATION_SEC        = 5.0f * 60.0f;
 }
+
+// Where music controls are routed
+enum class MusicSource {
+    System, // Media keys to whatever app is playing (Spotify, YouTube...)
+    Local   // Built-in player for files in assets/music/
+};
 
 // State enum for the Catbus Pomodoro Clock
 enum class PomodoroMode {

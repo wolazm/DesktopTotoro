@@ -30,7 +30,8 @@
           "-lopengl32",
           "-lwinmm",
           "-lgdi32",
-          "-lwininet"
+          "-lwininet",
+          "-lole32"
         ],
         "options": {
           "cwd": "${workspaceFolder}"
@@ -72,7 +73,8 @@
           "-lopengl32",
           "-lwinmm",
           "-lgdi32",
-          "-lwininet"
+          "-lwininet",
+          "-lole32"
         ],
         "options": {
           "cwd": "${workspaceFolder}"

@@ -16,6 +16,13 @@ bool parseIsRaining(const std::string& json);
 float parseTemperature(const std::string& json);
 std::string parseWeatherCondition(const std::string& json);
 
+// Media playback in other apps (Spotify, browsers...)
+enum class MediaKey { PlayPause, Next, Previous };
+void sendMediaKey(MediaKey key);
+
+// UTF-8 "Artist - Song" from Spotify's window or a YouTube tab title; empty if none found
+std::string getNowPlayingTitle();
+
 // Win32 API window styling to enable borderless layered transparency
 void applyWin32TransparentStyle(sf::WindowHandle handle, sf::Color keyColor);
 

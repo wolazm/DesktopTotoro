@@ -10,9 +10,10 @@ A transparent, interactive C++17 desktop companion and utility widget for Window
   * **Main Companion Window**: Displays Totoro with dynamic animations, audio visualizer beat effects, weather interactions, and media player controls.
   * **Catbus Pomodoro Clock Window**: A separate, independently draggable window that displays real-time clock output or operates as a Pomodoro focus/break timer.
 * **Live Weather Integration**: Connects asynchronously to the **OpenWeatherMap API** via native WinINet HTTPS requests to fetch local temperatures and weather conditions, auto-switching Totoro between idle and rain sprite states.
-* **Audio Player & Beat Visualizer**:
-  * Scans `assets/music/` for `.mp3`, `.wav`, `.ogg`, and `.flac` files with random shuffle playback.
-  * Real-time audio energy analysis triggers bouncy animation scaling and spawns Susuwatari (Soot Sprite) particle bursts on beat drops.
+* **Reacts to Any Music on Your PC**:
+  * Listens to your PC's audio output (WASAPI loopback), so Totoro bops and Soot Sprites burst on the beat whether music comes from Spotify, YouTube, or anything else.
+  * Media controls drive the app that's playing (via standard media keys), and the marquee shows the current Spotify track or YouTube tab title.
+  * A built-in **Local** player is still available for `.mp3`, `.wav`, `.ogg`, and `.flac` files in `assets/music/` (see [Music Sources](#music-sources)).
   * Animated marquee text displays current track details alongside live weather conditions.
 * **Interactive Particle Systems**:
   * **Petting Feedback**: Clicking Totoro triggers a squish animation and spawns multi-colored blooming flower particles.
@@ -30,7 +31,8 @@ DesktopTotoro/
 ├── Config.hpp            # Global settings, weather API parameters, and Pomodoro enums
 ├── Particles.hpp         # Flower, Soot Sprite, Raindrop, and RainSplash structs
 ├── Utils.hpp             # Win32, WinINet, JSON parsing, and flood-fill declarations
-├── Utils.cpp             # Utility implementations (API queries, transparency keying)
+├── Utils.cpp             # Utility implementations (API queries, media keys, transparency keying)
+├── AudioMonitor.hpp/.cpp # WASAPI loopback capture of system audio for beat detection
 ├── DesktopCompanion.hpp  # Main application class declaration and state management
 ├── DesktopCompanion.cpp  # Core loop, rendering, audio visualizer, and particle physics
 ├── main.cpp              # Application entry point
@@ -92,19 +94,20 @@ g++ -std=c++17 -g -DSFML_STATIC *.cpp -o main.exe \
   -static \
   -lsfml-audio-s -lsfml-graphics-s -lsfml-window-s -lsfml-system-s \
   -lvorbisenc -lvorbisfile -lvorbis -logg -lFLAC -lfreetype -lharfbuzz \
-  -lopengl32 -lwinmm -lgdi32 -lwininet
+  -lopengl32 -lwinmm -lgdi32 -lwininet -lole32
 ```
 
 #### Compilation Flag Breakdown
 * `-std=c++17`: Enables C++17 filesystem support and SFML 3 requirements.
 * `-DSFML_STATIC`: Tells the SFML headers you are linking the static (`-s`) libraries.
-* `*.cpp`: Compiles all source files (`main.cpp`, `DesktopCompanion.cpp`, `Utils.cpp`).
+* `*.cpp`: Compiles all source files (`main.cpp`, `DesktopCompanion.cpp`, `Utils.cpp`, `AudioMonitor.cpp`).
 * `-I.../include` / `-L.../lib`: SFML header and library search paths.
 * `-static`: Bakes SFML and the MinGW runtime into `main.exe`, so it needs no DLLs beyond those built into Windows.
 * `-lsfml-*-s`: Static SFML modules. **Order matters**: each library must come before the ones it depends on.
 * `-lvorbis… -logg -lFLAC -lfreetype -lharfbuzz`: Third-party codec/font libraries SFML's static modules depend on (shipped in SFML's `lib` folder).
 * `-lopengl32 -lwinmm -lgdi32`: Windows system libraries used by SFML's window/graphics and layered-window transparency.
 * `-lwininet`: Windows Internet API for HTTPS weather fetching.
+* `-lole32`: COM runtime, used by WASAPI to capture system audio.
 
 ---
 
@@ -123,6 +126,21 @@ Two tasks are provided (run via **Terminal → Run Task**):
 
 ---
 
+## Music Sources
+
+Totoro reacts to **any** audio playing on your PC, whichever source is selected. The source only decides where the media controls go and what the marquee shows:
+
+| Source | Play/Pause, Next, Previous | Marquee shows |
+|---|---|---|
+| **System** (default) | Sent as media keys to the app that's playing (Spotify, YouTube in a browser, most players) | Spotify's current track, or the YouTube tab title |
+| **Local** | Built-in shuffle player for files in `assets/music/` | The file name |
+
+* Press **`M`** (Totoro focused) or **`Ctrl+Alt+M`** (anywhere) to switch. Switching to System pauses the Local player.
+* Track names come from window titles: Spotify desktop's `Artist - Song` title, or a browser tab whose title contains ` - YouTube` (only the active tab of a browser window is visible to Windows). Other apps still get controls and beat effects; the marquee just says "Now Playing".
+* Brief sounds (notifications) are ignored; audio must play for ~0.4 s to count as music. Tune `SYSTEM_AUDIO_THRESHOLD` in `Config.hpp` if quiet music isn't detected.
+
+---
+
 ## Controls & Interaction Guide
 
 * **Left Click + Drag**: Drag Totoro or the Catbus window anywhere across your screens.
@@ -136,10 +154,12 @@ Two tasks are provided (run via **Terminal → Run Task**):
   * **`Ctrl+Alt+P`**: Play / Pause.
   * **`Ctrl+Alt+N`**: Next track.
   * **`Ctrl+Alt+B`**: Previous track ("back").
-  * Change the letters via `HOTKEY_PLAY_PAUSE`, `HOTKEY_NEXT`, `HOTKEY_PREVIOUS` in `Config.hpp`. If another app already owns a combo, a warning is printed and that hotkey is skipped.
+  * **`Ctrl+Alt+M`**: Switch music source (System ↔ Local).
+  * Change the letters via the `HOTKEY_*` constants in `Config.hpp`. If another app already owns a combo, a warning is printed and that hotkey is skipped.
 * **Keyboard Hotkeys** (when Totoro's window is focused):
   * **`Space`**: Play / Pause.
   * **`→` / `←`**: Next / Previous track.
+  * **`M`**: Switch music source (System ↔ Local).
   * **`R`**: Toggle manual rain state on/off.
   * **`T`**: Manual weather debug: Decrement temperature by `-10°F`.
   * **`Y`**: Manual weather debug: Increment temperature by `+10°F`.
