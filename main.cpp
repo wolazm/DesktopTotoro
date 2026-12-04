@@ -28,7 +28,9 @@ int main() {
     // global hotkeys and add a duplicate tray icon
     HANDLE instanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\DesktopTotoro.SingleInstance");
     if (instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        std::cout << "[Info] Totoro Companion is already running (see the tray icon)." << std::endl;
+        // Launching again (e.g. from the Start menu) opens the running copy's settings
+        TrayController::openSettingsInRunningInstance();
+        std::cout << "[Info] Totoro Companion is already running; opened its settings." << std::endl;
         CloseHandle(instanceMutex);
         return 0;
     }

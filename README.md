@@ -19,7 +19,7 @@ A transparent, interactive C++17 desktop companion and utility widget for Window
   * **Petting Feedback**: Clicking Totoro triggers a squish animation and spawns multi-colored blooming flower particles.
   * **Weather Particles**: Realistic raindrops with leaf/umbrella collision dynamics and splash particle mechanics.
   * **Susuwatari**: Soot sprites that float up and transform into Star Candy (Konpeitō) particles.
-* **Tray Icon & Settings**: A system tray icon with media controls, show/hide, "Start with Windows", and quit. Everything else is in an editable `settings.ini` that reloads as soon as you save it; window positions are remembered (see [Settings](#settings-settingsini)).
+* **Tray Icon & Settings**: A system tray icon with media controls, show/hide, "Start with Windows", and quit, plus a **Settings** window for weather, music, hotkeys, and Pomodoro options. Changes apply instantly; window positions are remembered (see [Settings](#settings-settingsini)).
 * **Native Win32 Transparency & Dragging**: Uses Chroma Keying (`LWA_COLORKEY`) for borderless transparency and forwards window drag events to the OS via `WM_NCLBUTTONDOWN`.
 * **BFS Flood-Fill Filtering**: Automatically replaces image background artifacts with chroma key masks at runtime while preserving inner white outlines.
 
@@ -32,6 +32,7 @@ DesktopTotoro/
 ├── Config.hpp            # Build-time constants (asset paths, sprite grid, frame rates) and enums
 ├── Settings.hpp/.cpp     # User settings: load/save %APPDATA%\DesktopTotoro\settings.ini
 ├── Tray.hpp/.cpp         # Tray icon + menu, global hotkeys, "Start with Windows"
+├── SettingsWindow.hpp/.cpp # Native settings form (opened from the tray)
 ├── Particles.hpp         # Flower, Soot Sprite, Raindrop, and RainSplash structs
 ├── Utils.hpp             # Win32, WinINet, JSON parsing, and flood-fill declarations
 ├── Utils.cpp             # Utility implementations (API queries, media keys, transparency keying)
@@ -128,7 +129,7 @@ Two tasks are provided (run via **Terminal → Run Task**):
 
 `main.exe` is fully self-contained: no PATH setup or DLL copying is needed. Keep it **next to the `assets/` folder** (and `weather_api_key.txt`, if you use one). It always loads them from its own folder, so shortcuts and "Start with Windows" work from anywhere.
 
-Only one copy runs at a time; launching it again does nothing while it's already in the tray.
+Only one copy runs at a time; launching it again while it's running opens its **Settings** window.
 
 ---
 
@@ -141,7 +142,7 @@ Totoro adds an icon to the notification area (it may be under the **^** overflow
 * **Show Totoro** / **Show Catbus clock**: hide either window without quitting
 * **Reset window positions**: move both back to their default corners
 * **Start with Windows**: launch automatically when you sign in
-* **Edit settings...**: opens `settings.ini`
+* **Settings...**: opens the settings window (see [Settings](#settings-settingsini))
 * **Quit**
 
 ---
@@ -189,7 +190,9 @@ Totoro reacts to **any** audio playing on your PC, whichever source is selected.
 
 ## Settings (`settings.ini`)
 
-User settings live in **`%APPDATA%\DesktopTotoro\settings.ini`**, created with defaults on first run. Open it from the tray menu (**Edit settings...**). Changes apply within a second of saving, with no restart. Invalid values are ignored (a warning is printed) and the default is kept.
+Open **Settings...** from the tray menu, or launch the app again while it's running. The window covers everything in the table below. **Save** applies changes within a second, with no restart; invalid values are pointed out before anything is saved.
+
+Behind the window is a plain text file, **`%APPDATA%\DesktopTotoro\settings.ini`**, created with defaults on first run. **Edit as text...** in the Settings window opens it, and saved edits also apply live. Invalid values in the file are ignored (a warning is printed) and the default is kept.
 
 | Section | Key | Default | Meaning |
 |---|---|---|---|
@@ -228,5 +231,5 @@ Things that only change with the artwork stay in `Config.hpp`: asset paths, spri
 2. **"sfml-*.dll was not found" (`0xC0000135`)**: `main.exe` was built the old dynamic way. Rebuild with the VS Code task (or the command above); the static build has no SFML DLL dependency. Check with `objdump -p main.exe | grep "DLL Name"`: no `sfml-` entries should appear.
 3. **`SFML/Graphics.hpp: No such file or directory`**: SFML isn't at `D:\Libraries\SFML-3.1.0`, or `.vscode/tasks.json` points somewhere else. See [SFML Setup](#sfml-setup-kept-outside-the-repo).
 4. **Weather Temperature Stuck at 82°F**: Check that an API key is available (see [Weather API Key](#weather-api-key)); the console prints `[Info] No OpenWeatherMap API key or city set` otherwise. Newly generated OpenWeatherMap API keys take up to 30–60 minutes to activate on their servers. Check `city` in `settings.ini` (e.g. `London,GB`).
-5. **Nothing happens when launching**: Another copy is already running. Look for its tray icon (check the **^** overflow area).
+5. **Launching opens Settings instead of a new Totoro**: Another copy is already running. Look for its tray icon (check the **^** overflow area).
 6. **Totoro is off-screen or lost**: Use **Reset window positions** in the tray menu, or clear `totoro_position` in `settings.ini`.

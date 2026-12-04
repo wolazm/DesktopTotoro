@@ -1,4 +1,5 @@
 #include "Tray.hpp"
+#include "SettingsWindow.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include <algorithm>
@@ -10,6 +11,7 @@
 namespace {
     constexpr UINT WM_TRAY_ICON      = WM_APP + 1; // Tray icon mouse events
     constexpr UINT WM_TRAY_HOTKEYS   = WM_APP + 2; // Re-register hotkeys after a settings change
+    constexpr UINT WM_TRAY_SETTINGS  = WM_APP + 3; // Open the settings window (sent by a second launch)
     constexpr UINT TRAY_ICON_ID      = 1;
     constexpr wchar_t WINDOW_CLASS[] = L"DesktopTotoroTray";
     constexpr wchar_t TOOLTIP[]      = L"Totoro Companion";
@@ -190,6 +192,9 @@ void TrayController::stop() {
 void TrayController::run(std::promise<bool> ready) {
     HINSTANCE instance = GetModuleHandleW(nullptr);
 
+    // The settings window's folder picker is a COM object
+    const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+
     WNDCLASSEXW windowClass{};
     windowClass.cbSize        = sizeof(windowClass);
     windowClass.lpfnWndProc   = trayWindowProc;
@@ -205,6 +210,7 @@ void TrayController::run(std::promise<bool> ready) {
                                 0, 0, 0, 0, nullptr, nullptr, instance, this);
     if (!hwnd) {
         std::cerr << "[Warning] Could not create the tray icon window; tray and hotkeys disabled." << std::endl;
+        if (comReady) CoUninitialize();
         ready.set_value(false);
         return;
     }
@@ -216,9 +222,12 @@ void TrayController::run(std::promise<bool> ready) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (SettingsWindow::preTranslateMessage(&msg)) continue; // Tab/Enter/Esc in the form
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+    if (comReady) CoUninitialize();
 }
 
 // =============================================================================
@@ -243,11 +252,16 @@ long long TrayController::handleMessage(void* window, unsigned int msg, unsigned
             registerHotkeys();
             return 0;
 
+        case WM_TRAY_SETTINGS:
+            SettingsWindow::open(m_settingsPath, m_icon);
+            return 0;
+
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
 
         case WM_DESTROY: {
+            SettingsWindow::close();
             NOTIFYICONDATAW data{};
             data.cbSize = sizeof(data);
             data.hWnd   = hwnd;
@@ -337,7 +351,7 @@ void TrayController::showMenu() {
     AppendMenuW(menu, MF_STRING, ID_RESET_POSITIONS, L"Reset window positions");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, checked(isStartWithWindowsEnabled()), ID_START_WITH_WINDOWS, L"Start with Windows");
-    AppendMenuW(menu, MF_STRING, ID_EDIT_SETTINGS, L"Edit settings...");
+    AppendMenuW(menu, MF_STRING, ID_EDIT_SETTINGS, L"Settings...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_QUIT, L"Quit");
 
@@ -369,17 +383,17 @@ void TrayController::onMenuCommand(unsigned int id) {
             setStartWithWindows(!isStartWithWindowsEnabled());
             break;
 
-        case ID_EDIT_SETTINGS: {
-            const std::wstring path = m_settingsPath.wstring();
-            const auto result = reinterpret_cast<INT_PTR>(
-                ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-            if (result <= 32) { // No app associated with .ini
-                const std::wstring args = L"\"" + path + L"\"";
-                ShellExecuteW(nullptr, L"open", L"notepad.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
-            }
+        case ID_EDIT_SETTINGS:
+            SettingsWindow::open(m_settingsPath, m_icon);
             break;
-        }
     }
+}
+
+bool TrayController::openSettingsInRunningInstance() {
+    HWND tray = FindWindowW(WINDOW_CLASS, nullptr);
+    if (!tray) return false;
+    AllowSetForegroundWindow(ASFW_ANY); // Let the running copy bring its window to the front
+    return PostMessageW(tray, WM_TRAY_SETTINGS, 0, 0) != FALSE;
 }
 
 // =============================================================================

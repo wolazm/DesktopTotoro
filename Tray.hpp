@@ -61,6 +61,9 @@ public:
     static bool setStartWithWindows(bool enabled);
     static void refreshStartWithWindowsPath(); // Keeps the entry valid if the exe moved
 
+    // Asks an already-running copy to show its settings window (second launch)
+    static bool openSettingsInRunningInstance();
+
     // Internal: the tray window's message handler (tray thread only). Win32 types
     // are spelled out as plain integers so this header stays free of <windows.h>.
     long long handleMessage(void* hwnd, unsigned int msg, unsigned long long wParam, long long lParam);

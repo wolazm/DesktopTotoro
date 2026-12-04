@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -200,9 +201,10 @@ bool Settings::save(const fs::path& path) const {
            "totoro_position = " << positionText(totoroPosition) << "\n"
            "catbus_position = " << positionText(catbusPosition) << "\n";
 
-    // Write to a temp file and swap it in, so a crash never leaves a half-written file
+    // Write to a temp file and swap it in, so a crash never leaves a half-written file.
+    // Per-thread name: the settings window (tray thread) and main thread both save.
     fs::path temp = path;
-    temp += L".tmp";
+    temp += ".tmp" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
     {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         if (!file) return false;
