@@ -1,1 +1,10 @@
+# Build artifacts
 *.exe
+*.o
+
+# Local-only files
+*.lnk
+weather_api_key.txt
+
+# Third-party libraries live outside the repo (see README)
+SFML-*/

@@ -5,6 +5,9 @@
 // Formats the current local system time into "hh:mm AM/PM"
 std::string getCurrentTimeString();
 
+// Reads the OpenWeatherMap API key from the OPENWEATHER_API_KEY env var or a key file
+std::string loadWeatherApiKey(const std::string& keyFilePath);
+
 // WinINet HTTPS network query helper
 std::string fetchURL(const std::string& host, const std::string& path);
 

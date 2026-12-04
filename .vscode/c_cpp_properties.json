@@ -4,9 +4,9 @@
         "name": "Win32",
         "includePath": [
           "${workspaceFolder}/**",
-          "${workspaceFolder}/SFML-3.1.0/include"
+          "D:/Libraries/SFML-3.1.0/include"
         ],
-        "compilerPath": "C:/MinGW/bin/g++.exe",
+        "compilerPath": "D:/mingw64/bin/g++.exe",
         "cStandard": "c17",
         "cppStandard": "c++17",
         "intelliSenseMode": "windows-gcc-x64"

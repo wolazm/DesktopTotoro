@@ -34,6 +34,7 @@ DesktopTotoro/
 ├── DesktopCompanion.hpp  # Main application class declaration and state management
 ├── DesktopCompanion.cpp  # Core loop, rendering, audio visualizer, and particle physics
 ├── main.cpp              # Application entry point
+├── weather_api_key.txt   # Your OpenWeatherMap key (gitignored, create locally)
 ├── assets/
 │   ├── animations/
 │   │   ├── totoro_idle.png
@@ -51,8 +52,30 @@ DesktopTotoro/
 
 1. **Operating System**: Windows 10 or Windows 11
 2. **Compiler**: MinGW-w64 (`g++` C++17 compliant)
-3. **Libraries**: [SFML 3.x](https://www.sfml-dev.org/download.php) (Tested on SFML 3.1.0)
+3. **Libraries**: [SFML 3.x](https://www.sfml-dev.org/download.php) (Tested on SFML 3.1.0, MinGW 64-bit build)
 4. **API Key**: Free [OpenWeatherMap API Key](https://openweathermap.org/) (for live weather updates)
+
+---
+
+## SFML Setup (kept outside the repo)
+
+SFML is **not** stored in this repository (it is ~300 MB). It is only needed to **build**; the app links SFML statically, so `main.exe` runs on its own with no SFML DLLs. The build expects SFML at:
+
+```text
+D:\Libraries\SFML-3.1.0\
+├── include\  # headers (needed to compile)
+└── lib\      # static libraries *-s.a plus FLAC/vorbis/ogg/freetype (needed to link)
+```
+
+1. Download the **SFML 3.1.0 GCC MinGW (SEH) 64-bit** package from the [SFML download page](https://www.sfml-dev.org/download.php). It must match your MinGW compiler version.
+2. Extract it so the folder above exists at `D:\Libraries\SFML-3.1.0`.
+
+**Using a different location?** Replace `D:/Libraries/SFML-3.1.0` everywhere it appears:
+
+* `.vscode/tasks.json`: the `-I.../include` and `-L.../lib` arguments (in both tasks)
+* `.vscode/c_cpp_properties.json`: `includePath` (for IntelliSense)
+
+`SFML-*/` is gitignored, so an SFML copy accidentally placed inside the project won't be committed.
 
 ---
 
@@ -63,72 +86,40 @@ DesktopTotoro/
 Open terminal in the project root directory and execute:
 
 ```bash
-g++ -std=c++17 -g *.cpp -o main.exe \
-  -I. -I./SFML-3.1.0/include \
-  -L./SFML-3.1.0/lib \
-  -static-libgcc -static-libstdc++ \
-  -lsfml-audio -lsfml-graphics -lsfml-window -lsfml-system \
-  -lgdi32 -lwininet
+g++ -std=c++17 -g -DSFML_STATIC *.cpp -o main.exe \
+  -ID:/Libraries/SFML-3.1.0/include \
+  -LD:/Libraries/SFML-3.1.0/lib \
+  -static \
+  -lsfml-audio-s -lsfml-graphics-s -lsfml-window-s -lsfml-system-s \
+  -lvorbisenc -lvorbisfile -lvorbis -logg -lFLAC -lfreetype -lharfbuzz \
+  -lopengl32 -lwinmm -lgdi32 -lwininet
 ```
 
 #### Compilation Flag Breakdown
 * `-std=c++17`: Enables C++17 filesystem support and SFML 3 requirements.
+* `-DSFML_STATIC`: Tells the SFML headers you are linking the static (`-s`) libraries.
 * `*.cpp`: Compiles all source files (`main.cpp`, `DesktopCompanion.cpp`, `Utils.cpp`).
-* `-I. -I./SFML-3.1.0/include`: Adds current directory and SFML header include paths.
-* `-lsfml-audio -lsfml-graphics -lsfml-window -lsfml-system`: Links SFML 3 modules.
-* `-lgdi32`: Win32 GDI library required for `SetLayeredWindowAttributes` transparency.
+* `-I.../include` / `-L.../lib`: SFML header and library search paths.
+* `-static`: Bakes SFML and the MinGW runtime into `main.exe`, so it needs no DLLs beyond those built into Windows.
+* `-lsfml-*-s`: Static SFML modules. **Order matters**: each library must come before the ones it depends on.
+* `-lvorbis… -logg -lFLAC -lfreetype -lharfbuzz`: Third-party codec/font libraries SFML's static modules depend on (shipped in SFML's `lib` folder).
+* `-lopengl32 -lwinmm -lgdi32`: Windows system libraries used by SFML's window/graphics and layered-window transparency.
 * `-lwininet`: Windows Internet API for HTTPS weather fetching.
 
 ---
 
-### VS Code Build Task Setup (`.vscode/tasks.json`)
+### VS Code Build Tasks (`.vscode/tasks.json`)
 
-```json
-{
-    "version": "2.0.0",
-    "tasks": [
-        {
-            "type": "shell",
-            "label": "Build Totoro Companion",
-            "command": "D:/mingw64/bin/g++.exe",
-            "args": [
-                "-std=c++17",
-                "-g",
-                "${workspaceFolder}/*.cpp",
-                "-o",
-                "${workspaceFolder}/main.exe",
-                "-I${workspaceFolder}",
-                "-I${workspaceFolder}/SFML-3.1.0/include",
-                "-L${workspaceFolder}/SFML-3.1.0/lib",
-                "-static-libgcc",
-                "-static-libstdc++",
-                "-lsfml-audio",
-                "-lsfml-graphics",
-                "-lsfml-window",
-                "-lsfml-system",
-                "-lgdi32",
-                "-lwininet"
-            ],
-            "group": {
-                "kind": "build",
-                "isDefault": true
-            }
-        }
-    ]
-}
-```
+Two tasks are provided (run via **Terminal → Run Task**):
+
+* **Build SFML Totoro** (default, `Ctrl+Shift+B`): debug build (`-g -Wall`) with a console window for `[Debug]` logs.
+* **Build SFML Totoro (Release)**: optimized build (`-O2 -mwindows`) with no console window, for everyday desktop use.
 
 ---
 
-## Environment & DLL Configuration
+## Running
 
-To run `main.exe` without copying SFML and MinGW DLL files into your project folder, add their directories to your Windows User `PATH` via PowerShell:
-
-```powershell
-[Environment]::SetEnvironmentVariable("Path", "D:\mingw64\bin;D:\DesktopTotoro\SFML-3.1.0\bin;" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")
-```
-
-*(Restart VS Code or terminal windows after running this command to apply changes).*
+`main.exe` is fully self-contained: no PATH setup or DLL copying is needed. Double-click it, or copy it anywhere **together with the `assets/` folder** (and `weather_api_key.txt`), since it loads those relative to its working directory.
 
 ---
 
@@ -151,12 +142,22 @@ To run `main.exe` without copying SFML and MinGW DLL files into your project fol
 
 ## Configuration (`Config.hpp`)
 
+### Weather API Key
+
+The key is **not** stored in source. Provide it in either of these ways (the environment variable wins):
+
+1. Create `weather_api_key.txt` in the project root containing just the key (this file is gitignored), or
+2. Set the `OPENWEATHER_API_KEY` environment variable.
+
+If neither is present, live weather is disabled and the debug hotkeys still work.
+
+### Other Settings
+
 Customize default parameters inside `Config.hpp`:
 
 ```cpp
 namespace Config {
     // OpenWeatherMap Configuration
-    const std::string WEATHER_API_KEY   = "YOUR_OPENWEATHERMAP_API_KEY"; 
     const std::string CITY_NAME         = "Austin,US";      
     const std::string DISPLAY_CITY_NAME = "Austin, TX";    
     constexpr int WEATHER_UPDATE_INTERVAL_SEC = 900; // Polls every 15 mins
@@ -173,5 +174,6 @@ namespace Config {
 ## Troubleshooting
 
 1. **Undefined Reference Linker Errors**: Ensure `*.cpp` is specified in your build command so `Utils.cpp` and `DesktopCompanion.cpp` are compiled alongside `main.cpp`.
-2. **Missing DLL Error (`0xC0000135`)**: Ensure `D:\mingw64\bin` and `SFML-3.1.0\bin` are added to your Windows `PATH` environment variable, or run the app via a local batch script (`run.bat`).
-3. **Weather Temperature Stuck at 82°F**: Newly generated OpenWeatherMap API keys take up to 30–60 minutes to activate on their servers. Verify that `Config::CITY_NAME` uses no unencoded spaces (e.g., `"Austin,US"`).
+2. **"sfml-*.dll was not found" (`0xC0000135`)**: `main.exe` was built the old dynamic way. Rebuild with the VS Code task (or the command above); the static build has no SFML DLL dependency. Check with `objdump -p main.exe | grep "DLL Name"`: no `sfml-` entries should appear.
+3. **`SFML/Graphics.hpp: No such file or directory`**: SFML isn't at `D:\Libraries\SFML-3.1.0`, or `.vscode/tasks.json` points somewhere else. See [SFML Setup](#sfml-setup-kept-outside-the-repo).
+4. **Weather Temperature Stuck at 82°F**: Check that `weather_api_key.txt` exists next to `main.exe`'s working directory (the console prints `[Info] No OpenWeatherMap API key found` otherwise). Newly generated OpenWeatherMap API keys take up to 30–60 minutes to activate on their servers. Verify that `Config::CITY_NAME` uses no unencoded spaces (e.g., `"Austin,US"`).
