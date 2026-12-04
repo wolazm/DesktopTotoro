@@ -1,4 +1,5 @@
 #include "DesktopCompanion.hpp"
+#include "Utils.hpp"
 #include <windows.h>
 #include <iostream>
 #include <vector>
@@ -36,6 +37,9 @@ int main() {
     }
 
     useExeFolderAsWorkingDirectory();
+
+    // Draw at the monitor's real resolution instead of letting Windows scale us
+    enablePerMonitorDpiAwareness();
 
     int exitCode = 0;
     {

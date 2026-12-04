@@ -81,6 +81,13 @@ private:
     void setCatbusVisible(bool visible);
     void placeWindows();
     void dragWindow(sf::RenderWindow& window, std::optional<sf::Vector2i>& saved);
+
+    // High DPI: windows draw in logical units through a view; the OS window is
+    // logical size x monitor scale, so art and text render at full resolution
+    void updateDpiScales();
+    bool fitWindowToDpi(sf::RenderWindow& window, sf::Vector2f logicalSize, float& scale);
+    void styleTextForScale(sf::Text& text, unsigned int baseSize, float outline, float scale);
+    void refreshCatbusTextStyle();
     void cyclePomodoro();
     void quit();
 
@@ -94,6 +101,12 @@ private:
     // SFML Windows
     sf::RenderWindow           m_window;      // Main Totoro Companion Window
     sf::RenderWindow           m_clockWindow; // Standalone Draggable Catbus Window
+
+    // Display scaling per window (1.0 = 100%) and the size each scene is laid out in
+    sf::Vector2f               m_mainLogicalSize;
+    sf::Vector2f               m_clockLogicalSize;
+    float                      m_mainScale  = 1.0f;
+    float                      m_clockScale = 1.0f;
 
     // Textures & Sprites
     sf::Texture                m_idleTexture;

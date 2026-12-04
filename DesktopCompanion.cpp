@@ -34,6 +34,12 @@ namespace {
 
     // True if a window at pos would be at least partly visible on some monitor
     // (a saved position can point at a monitor that has since been unplugged)
+    // Physical window size for a logical size at a display scale
+    sf::Vector2u scaledSize(sf::Vector2f logical, float scale) {
+        return {static_cast<unsigned int>(std::lround(logical.x * scale)),
+                static_cast<unsigned int>(std::lround(logical.y * scale))};
+    }
+
     bool isOnAnyMonitor(sf::Vector2i pos, sf::Vector2u size) {
         RECT rect{pos.x, pos.y, pos.x + static_cast<LONG>(size.x), pos.y + static_cast<LONG>(size.y)};
         return MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) != nullptr;
@@ -140,14 +146,22 @@ bool DesktopCompanion::initialize() {
     const float spriteWidth  = static_cast<float>(m_frameWidth) * Config::SCALE_FACTOR;
     const float spriteHeight = static_cast<float>(m_frameHeight) * Config::SCALE_FACTOR;
 
-    // Calculate window bounds with additional top padding for floating UI/Marquee
+    // Calculate window bounds with additional top padding for floating UI/Marquee.
+    // These are logical units; the real window is this times the display scale.
     const float windowWidth  = spriteWidth;
     const float windowHeight = spriteHeight + Config::TOP_PADDING;
+    m_mainLogicalSize = {windowWidth, windowHeight};
+
+    // Size for the scale of the monitor it will appear on, so a saved position
+    // isn't shifted by a resize right after placement
+    const sf::IntRect primaryWork = getWorkAreaAt({0, 0});
+    m_mainScale = getDpiForPoint(m_settings.totoroPosition.value_or(
+                      primaryWork.position + primaryWork.size - sf::Vector2i{1, 1})) / 96.0f;
 
     // Create primary borderless SFML window using SFML 3 Vector2u mode syntax
-    m_window.create(sf::VideoMode({static_cast<unsigned int>(windowWidth),
-                                   static_cast<unsigned int>(windowHeight)}),
+    m_window.create(sf::VideoMode(scaledSize(m_mainLogicalSize, m_mainScale)),
                     "Totoro Companion", sf::Style::None);
+    m_window.setView(sf::View(sf::FloatRect({0.0f, 0.0f}, m_mainLogicalSize)));
 
     // Apply Win32 WS_EX_LAYERED style to make green background transparent
     applyWin32TransparentStyle(m_window.getNativeHandle(), Config::CHROMA_KEY);
@@ -165,7 +179,6 @@ bool DesktopCompanion::initialize() {
         m_catbusClockText.emplace(m_font, "", 16);
         m_catbusClockText->setFillColor(sf::Color(255, 235, 170));
         m_catbusClockText->setOutlineColor(sf::Color(20, 10, 5));
-        m_catbusClockText->setOutlineThickness(1.5f);
     }
 
     // -------------------------------------------------------------------------
@@ -176,9 +189,13 @@ bool DesktopCompanion::initialize() {
         float clockScale  = Config::CATBUS_STANDALONE_WIDTH / static_cast<float>(catbusSize.x);
         float clockHeight = static_cast<float>(catbusSize.y) * clockScale;
 
-        m_clockWindow.create(sf::VideoMode({static_cast<unsigned int>(Config::CATBUS_STANDALONE_WIDTH),
-                                            static_cast<unsigned int>(clockHeight)}),
+        m_clockLogicalSize = {Config::CATBUS_STANDALONE_WIDTH, clockHeight};
+        m_clockScale = getDpiForPoint(m_settings.catbusPosition.value_or(
+                           sf::Vector2i{primaryWork.position.x + primaryWork.size.x - 1, primaryWork.position.y})) / 96.0f;
+
+        m_clockWindow.create(sf::VideoMode(scaledSize(m_clockLogicalSize, m_clockScale)),
                              "Catbus Clock", sf::Style::None);
+        m_clockWindow.setView(sf::View(sf::FloatRect({0.0f, 0.0f}, m_clockLogicalSize)));
 
         applyWin32TransparentStyle(m_clockWindow.getNativeHandle(), Config::CHROMA_KEY);
 
@@ -186,8 +203,11 @@ bool DesktopCompanion::initialize() {
         m_catbusSprite->setScale({clockScale, clockScale});
     }
 
-    // Saved positions (or the default corners), then the saved visibility
+    // Saved positions (or the default corners), then match each window to the
+    // scale of the monitor it actually landed on
     placeWindows();
+    updateDpiScales();
+    refreshCatbusTextStyle();
 
     // Pick random initial track if playlist is non-empty
     if (!m_playlist.empty()) {
@@ -244,6 +264,9 @@ void DesktopCompanion::checkSettingsFile(float dt) {
     if (m_settingsCheckTimer > 0.0f) return;
     m_settingsCheckTimer = Config::SETTINGS_POLL_SEC;
 
+    // Same cadence: pick up changes to Windows' display Scale setting
+    updateDpiScales();
+
     std::error_code ec;
     const auto writeTime = fs::last_write_time(m_settingsPath, ec);
     if (ec || writeTime == m_settingsWriteTime) return;
@@ -293,6 +316,7 @@ void DesktopCompanion::applySettings(const Settings& previous) {
 
     if (s.totoroPosition != previous.totoroPosition || s.catbusPosition != previous.catbusPosition) {
         placeWindows();
+        updateDpiScales();
     }
     setTotoroVisible(s.showTotoro);
     setCatbusVisible(s.showCatbus);
@@ -333,6 +357,7 @@ void DesktopCompanion::handleTrayCommands() {
         m_settings.totoroPosition.reset();
         m_settings.catbusPosition.reset();
         placeWindows();
+        updateDpiScales();
         changed = true;
     }
     if (changed) saveSettings();
@@ -373,8 +398,18 @@ void DesktopCompanion::placeWindows() {
     SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0);
 
     auto place = [](sf::RenderWindow& window, const std::optional<sf::Vector2i>& saved, sf::Vector2i fallback) {
-        const bool useSaved = saved && isOnAnyMonitor(*saved, window.getSize());
-        window.setPosition(useSaved ? *saved : fallback);
+        const sf::Vector2i size = sf::Vector2i(window.getSize());
+        if (!saved || !isOnAnyMonitor(*saved, window.getSize())) {
+            window.setPosition(fallback);
+            return;
+        }
+
+        // Pull it fully onto that monitor: the window may now be bigger than when the
+        // spot was saved (display scale raised) or the resolution may have dropped
+        const sf::IntRect work = getWorkAreaAt(*saved + size / 2);
+        window.setPosition({
+            std::clamp(saved->x, work.position.x, std::max(work.position.x, work.position.x + work.size.x - size.x)),
+            std::clamp(saved->y, work.position.y, std::max(work.position.y, work.position.y + work.size.y - size.y))});
     };
 
     const sf::Vector2u mainSize = m_window.getSize();
@@ -399,11 +434,84 @@ void DesktopCompanion::dragWindow(sf::RenderWindow& window, std::optional<sf::Ve
     ReleaseCapture();
     SendMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
 
+    // Dropped on a monitor with different scaling: resize before saving the spot
+    updateDpiScales();
+
     const sf::Vector2i after = window.getPosition();
     if (after != before) {
         saved = after;
         saveSettings();
     }
+}
+
+/**
+ *  Re-fits both windows to their monitors' display scaling (after a drag, a
+ * placement change, or the user changing Windows' Scale setting).
+ */
+void DesktopCompanion::updateDpiScales() {
+    if (fitWindowToDpi(m_window, m_mainLogicalSize, m_mainScale)) {
+        updateMarqueeText();     // Re-rasterize text at the new size
+        updateTextureFrame(m_currentFrame);
+        m_mainDirty = true;
+    }
+    if (m_clockWindow.isOpen() && fitWindowToDpi(m_clockWindow, m_clockLogicalSize, m_clockScale)) {
+        refreshCatbusTextStyle();
+    }
+}
+
+/**
+ *  Resizes a window to logicalSize x the scale of the monitor under its center.
+ * Keeps the center in place (so the monitor, and therefore the scale, can't flip
+ * back and forth), keeps it against any work-area edge it was touching (so the
+ * default corners stay corners), and keeps it inside that monitor's work area.
+ * @return True if the scale changed.
+ */
+bool DesktopCompanion::fitWindowToDpi(sf::RenderWindow& window, sf::Vector2f logicalSize, float& scale) {
+    const sf::Vector2i pos    = window.getPosition();
+    const sf::Vector2i size   = sf::Vector2i(window.getSize());
+    const sf::Vector2i center = pos + size / 2;
+
+    const float newScale = getDpiForPoint(center) / 96.0f;
+    if (std::abs(newScale - scale) < 0.01f) return false;
+    scale = newScale;
+
+    const sf::Vector2u newSizeU = scaledSize(logicalSize, newScale);
+    const sf::Vector2i newSize  = sf::Vector2i(newSizeU);
+    const sf::IntRect  work     = getWorkAreaAt(center);
+    const int workRight  = work.position.x + work.size.x;
+    const int workBottom = work.position.y + work.size.y;
+    constexpr int EDGE_SNAP = 2;
+
+    sf::Vector2i newPos = center - newSize / 2;
+    if (std::abs(pos.x - work.position.x) <= EDGE_SNAP)        newPos.x = work.position.x;
+    else if (std::abs(pos.x + size.x - workRight) <= EDGE_SNAP) newPos.x = workRight - newSize.x;
+    if (std::abs(pos.y - work.position.y) <= EDGE_SNAP)         newPos.y = work.position.y;
+    else if (std::abs(pos.y + size.y - workBottom) <= EDGE_SNAP) newPos.y = workBottom - newSize.y;
+
+    newPos.x = std::clamp(newPos.x, work.position.x, std::max(work.position.x, workRight - newSize.x));
+    newPos.y = std::clamp(newPos.y, work.position.y, std::max(work.position.y, workBottom - newSize.y));
+
+    window.setSize(newSizeU);
+    window.setPosition(newPos);
+    window.setView(sf::View(sf::FloatRect({0.0f, 0.0f}, logicalSize)));
+    return true;
+}
+
+/**
+ *  Text is rasterized at its character size, so a view scale-up would blur it.
+ * Render glyphs at the physical size instead and undo the view scale on the text.
+ */
+void DesktopCompanion::styleTextForScale(sf::Text& text, unsigned int baseSize, float outline, float scale) {
+    text.setCharacterSize(static_cast<unsigned int>(std::lround(baseSize * scale)));
+    text.setOutlineThickness(outline * scale);
+    text.setScale({1.0f / scale, 1.0f / scale});
+}
+
+void DesktopCompanion::refreshCatbusTextStyle() {
+    if (!m_catbusClockText) return;
+    styleTextForScale(*m_catbusClockText, 16, 1.5f, m_clockScale);
+    m_catbusSignString.clear(); // Force a re-layout on the next update
+    m_clockDirty = true;
 }
 
 /**
@@ -517,7 +625,7 @@ void DesktopCompanion::updateMarqueeText() {
     m_trackText.emplace(m_font, sf::String::fromUtf8(rawText.begin(), rawText.end()), 18);
     m_trackText->setFillColor(sf::Color::White);
     m_trackText->setOutlineColor(sf::Color::Black);
-    m_trackText->setOutlineThickness(1.0f);
+    styleTextForScale(*m_trackText, 18, 1.0f, m_mainScale);
 }
 
 /**
@@ -567,8 +675,8 @@ void DesktopCompanion::updateCatbusSignText() {
     sf::FloatRect textBounds = m_catbusClockText->getLocalBounds();
     m_catbusClockText->setOrigin({textBounds.size.x / 2.0f, textBounds.size.y / 2.0f});
 
-    const float winWidth  = static_cast<float>(m_clockWindow.getSize().x);
-    const float winHeight = static_cast<float>(m_clockWindow.getSize().y);
+    const float winWidth  = m_clockLogicalSize.x;
+    const float winHeight = m_clockLogicalSize.y;
     m_catbusClockText->setPosition({winWidth / 2.0f, winHeight * 0.28f});
 }
 
@@ -791,7 +899,7 @@ bool DesktopCompanion::loadTrack(size_t index, bool startPlaying) {
 
     m_localTrackName = path.stem().u8string();
     updateMarqueeText();
-    m_textXPos = static_cast<float>(m_window.getSize().x);
+    m_textXPos = m_mainLogicalSize.x;
 
     if (startPlaying) {
         m_music.play();
@@ -1042,8 +1150,8 @@ void DesktopCompanion::updateAnimation(float dt) {
     m_sourcePlaying = (m_settings.musicSource == MusicSource::Local) ? m_isPlaying : m_systemAudioActive;
     m_musicActive   = m_isPlaying || m_systemAudioActive;
 
-    const float windowWidth  = static_cast<float>(m_window.getSize().x);
-    const float windowHeight = static_cast<float>(m_window.getSize().y);
+    const float windowWidth  = m_mainLogicalSize.x;
+    const float windowHeight = m_mainLogicalSize.y;
     const float centerX      = windowWidth / 2.0f;
 
     // -------------------------------------------------------------------------
@@ -1170,11 +1278,12 @@ void DesktopCompanion::updateAnimation(float dt) {
     // -------------------------------------------------------------------------
     if (m_trackText && m_sourcePlaying) {
         m_textXPos -= Config::SCROLL_SPEED * dt;
-        float textWidth = m_trackText->getLocalBounds().size.x;
+        float textWidth = m_trackText->getGlobalBounds().size.x; // After the 1/scale text scale
         if (m_textXPos < -textWidth) {
             m_textXPos = windowWidth;
         }
-        m_trackText->setPosition({std::round(m_textXPos), 14.0f});
+        // Snap to whole physical pixels so glyphs stay crisp while scrolling
+        m_trackText->setPosition({std::round(m_textXPos * m_mainScale) / m_mainScale, 14.0f});
     } else {
         m_textXPos = windowWidth;
     }
@@ -1183,10 +1292,12 @@ void DesktopCompanion::updateAnimation(float dt) {
         m_hoverTimer -= dt;
         m_isHovered = true;
     } else {
-        sf::Vector2i mousePos = sf::Mouse::getPosition(m_window);
+        // Physical pixels on both sides of the comparison
+        const sf::Vector2i mousePos = sf::Mouse::getPosition(m_window);
+        const sf::Vector2u physical = m_window.getSize();
         if (mousePos.x < 0 || mousePos.y < 0 ||
-            mousePos.x >= static_cast<int>(windowWidth) ||
-            mousePos.y >= static_cast<int>(windowHeight)) {
+            mousePos.x >= static_cast<int>(physical.x) ||
+            mousePos.y >= static_cast<int>(physical.y)) {
             m_isHovered = false;
         }
     }
@@ -1251,8 +1362,8 @@ void DesktopCompanion::updateTextureFrame(int frameIndex) {
 
     m_sprite->setTextureRect(sf::IntRect({col * m_frameWidth, row * m_frameHeight}, {m_frameWidth, m_frameHeight}));
 
-    const float windowWidth  = static_cast<float>(m_window.getSize().x);
-    const float windowHeight = static_cast<float>(m_window.getSize().y);
+    const float windowWidth  = m_mainLogicalSize.x;
+    const float windowHeight = m_mainLogicalSize.y;
 
     float yOffset = (row == 1) ? Config::BOTTOM_ROW_Y_OFFSET : 0.0f;
     m_sprite->setPosition({windowWidth / 2.0f, windowHeight + yOffset});
@@ -1354,11 +1465,11 @@ void DesktopCompanion::processEvents() {
 
             if (const auto* mousePressed = event->getIf<sf::Event::MouseButtonPressed>()) {
                 if (mousePressed->button == sf::Mouse::Button::Left) {
-                    sf::Vector2f clickPos(static_cast<float>(mousePressed->position.x),
-                                          static_cast<float>(mousePressed->position.y));
+                    // Event positions are physical pixels; the scene is laid out in logical units
+                    const sf::Vector2f clickPos = m_clockWindow.mapPixelToCoords(mousePressed->position);
 
-                    float winWidth  = static_cast<float>(m_clockWindow.getSize().x);
-                    float winHeight = static_cast<float>(m_clockWindow.getSize().y);
+                    const float winWidth  = m_clockLogicalSize.x;
+                    const float winHeight = m_clockLogicalSize.y;
 
                     sf::FloatRect boardBounds({winWidth * 0.18f, winHeight * 0.10f},
                                               {winWidth * 0.64f, winHeight * 0.35f});
@@ -1437,8 +1548,8 @@ void DesktopCompanion::processEvents() {
         // Mouse click routing (UI buttons vs pet interaction vs Win32 drag)
         if (const auto* mousePressed = event->getIf<sf::Event::MouseButtonPressed>()) {
             if (mousePressed->button == sf::Mouse::Button::Left) {
-                sf::Vector2f clickPos(static_cast<float>(mousePressed->position.x),
-                                      static_cast<float>(mousePressed->position.y));
+                // Event positions are physical pixels; buttons are laid out in logical units
+                const sf::Vector2f clickPos = m_window.mapPixelToCoords(mousePressed->position);
 
                 m_hoverTimer = 0.5f;
 

@@ -1,11 +1,14 @@
 #include "SettingsWindow.hpp"
 #include "Settings.hpp"
 #include "Tray.hpp"
+#include "Utils.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <cwctype>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -41,6 +44,7 @@ namespace {
         fs::path       settingsPath;
         HANDLE         visualStyles = INVALID_HANDLE_VALUE;
         bool           visualStylesTried = false;
+        UINT           dpi = 96;     // Of the monitor the window is on; layout is scaled by dpi/96
     };
     WindowState g;
 
@@ -71,6 +75,8 @@ namespace {
     }
 
     HWND item(int id) { return GetDlgItem(g.hwnd, id); }
+
+    int scaled(int value) { return MulDiv(value, static_cast<int>(g.dpi), 96); }
 
     std::wstring getText(int id) {
         HWND control = item(id);
@@ -113,11 +119,107 @@ namespace {
     }
 
     // -------------------------------------------------------------------------
+    // High DPI: font, frame size, and rebuilding the form for a new scale
+    // -------------------------------------------------------------------------
+    constexpr DWORD WINDOW_STYLE    = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    constexpr DWORD WINDOW_EX_STYLE = WS_EX_CONTROLPARENT;
+    constexpr UINT  MSG_DPI_CHANGED = 0x02E0; // WM_DPICHANGED
+
+    // System dialog font (Segoe UI 9pt on modern Windows) at the window's DPI.
+    // SystemParametersInfo reports it at the system DPI, so rescale from there.
+    HFONT createScaledFont(UINT dpi) {
+        NONCLIENTMETRICSW metrics{};
+        metrics.cbSize = sizeof(metrics);
+        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
+
+        HDC screen = GetDC(nullptr);
+        const int systemDpi = GetDeviceCaps(screen, LOGPIXELSY);
+        ReleaseDC(nullptr, screen);
+
+        metrics.lfMessageFont.lfHeight = MulDiv(metrics.lfMessageFont.lfHeight, static_cast<int>(dpi),
+                                                systemDpi > 0 ? systemDpi : 96);
+        return CreateFontIndirectW(&metrics.lfMessageFont);
+    }
+
+    // Outer window size for a client area of logical height clientHeight
+    SIZE frameSize(int clientHeight) {
+        RECT frame{0, 0, scaled(CLIENT_WIDTH), scaled(clientHeight)};
+
+        // Windows 10 1607+: title bar metrics for this DPI, not the system DPI
+        using AdjustForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        static const auto adjustForDpi = reinterpret_cast<AdjustForDpiFn>(reinterpret_cast<void*>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi")));
+        if (!adjustForDpi || !adjustForDpi(&frame, WINDOW_STYLE, FALSE, WINDOW_EX_STYLE, g.dpi)) {
+            AdjustWindowRectEx(&frame, WINDOW_STYLE, FALSE, WINDOW_EX_STYLE);
+        }
+        return {frame.right - frame.left, frame.bottom - frame.top};
+    }
+
+    int buildControls(); // Below
+
+    // Builds the form with the modern control look; returns the logical client height
+    int buildStyledControls() {
+        ULONG_PTR cookie = 0;
+        HANDLE styles = visualStylesContext();
+        const bool styled = styles != INVALID_HANDLE_VALUE && ActivateActCtx(styles, &cookie);
+        const int height = buildControls();
+        if (styled) DeactivateActCtx(0, cookie);
+        return height;
+    }
+
+    // Field values survive a rebuild for a new DPI
+    struct FormSnapshot {
+        std::vector<std::pair<int, std::wstring>> texts;
+        std::vector<std::pair<int, LRESULT>>      combos;
+        std::vector<std::pair<int, UINT>>         checks;
+    };
+
+    constexpr int TEXT_FIELDS[] = {IDC_CITY, IDC_DISPLAY_CITY, IDC_API_KEY, IDC_UPDATE_MINUTES, IDC_FOLDER,
+                                   IDC_THRESHOLD, IDC_HOTKEY_PLAY, IDC_HOTKEY_NEXT, IDC_HOTKEY_PREVIOUS,
+                                   IDC_HOTKEY_SOURCE, IDC_FOCUS, IDC_BREAK};
+    constexpr int COMBO_FIELDS[] = {IDC_UNITS, IDC_SOURCE};
+    constexpr int CHECK_FIELDS[] = {IDC_SHOW_TOTORO, IDC_SHOW_CATBUS, IDC_START_WITH_WINDOWS};
+
+    FormSnapshot takeSnapshot() {
+        FormSnapshot snapshot;
+        for (int id : TEXT_FIELDS)  snapshot.texts.emplace_back(id, getText(id));
+        for (int id : COMBO_FIELDS) snapshot.combos.emplace_back(id, SendMessageW(item(id), CB_GETCURSEL, 0, 0));
+        for (int id : CHECK_FIELDS) snapshot.checks.emplace_back(id, IsDlgButtonChecked(g.hwnd, id));
+        return snapshot;
+    }
+
+    void restoreSnapshot(const FormSnapshot& snapshot) {
+        for (const auto& [id, text] : snapshot.texts)    setText(id, text);
+        for (const auto& [id, index] : snapshot.combos)  SendMessageW(item(id), CB_SETCURSEL, static_cast<WPARAM>(index), 0);
+        for (const auto& [id, state] : snapshot.checks)  CheckDlgButton(g.hwnd, id, state);
+    }
+
+    // Moved to a monitor with different scaling: rebuild every control at the new size
+    void rebuildForDpi(UINT dpi, const RECT& suggested) {
+        const FormSnapshot snapshot = takeSnapshot();
+
+        while (HWND child = GetWindow(g.hwnd, GW_CHILD)) DestroyWindow(child);
+        if (g.font) DeleteObject(g.font);
+        g.dpi  = dpi;
+        g.font = createScaledFont(dpi);
+
+        const int clientHeight = buildStyledControls();
+        restoreSnapshot(snapshot);
+
+        const SIZE size = frameSize(clientHeight);
+        SetWindowPos(g.hwnd, nullptr, suggested.left, suggested.top, size.cx, size.cy,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        SetFocus(item(IDC_CITY));
+    }
+
+    // -------------------------------------------------------------------------
     // Control creation
     // -------------------------------------------------------------------------
     HWND add(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h,
              int id = 0, DWORD exStyle = 0) {
-        HWND control = CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h,
+        // Layout constants are at 100% scaling; convert to this monitor's pixels
+        HWND control = CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | style,
+                                       scaled(x), scaled(y), scaled(w), scaled(h),
                                        g.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                                        GetModuleHandleW(nullptr), nullptr);
         SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), FALSE);
@@ -450,6 +552,10 @@ namespace {
                 return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
             }
 
+            case MSG_DPI_CHANGED:
+                rebuildForDpi(HIWORD(wParam), *reinterpret_cast<const RECT*>(lParam));
+                return 0;
+
             case WM_CLOSE:
                 DestroyWindow(hwnd);
                 return 0;
@@ -487,49 +593,27 @@ void open(const fs::path& settingsPath, void* icon) {
     windowClass.hIcon         = static_cast<HICON>(icon);
     RegisterClassExW(&windowClass); // Fails harmlessly if already registered
 
-    // System dialog font (Segoe UI 9pt on modern Windows)
-    NONCLIENTMETRICSW metrics{};
-    metrics.cbSize = sizeof(metrics);
-    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
-    g.font = CreateFontIndirectW(&metrics.lfMessageFont);
-
-    // Controls created while this context is active get the modern look
-    ULONG_PTR cookie = 0;
-    HANDLE styles = visualStylesContext();
-    const bool styled = styles != INVALID_HANDLE_VALUE && ActivateActCtx(styles, &cookie);
-
-    const DWORD style   = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    const DWORD exStyle = WS_EX_CONTROLPARENT;
-    g.hwnd = CreateWindowExW(exStyle, WINDOW_CLASS, WINDOW_TITLE, style,
-                             CW_USEDEFAULT, CW_USEDEFAULT, CLIENT_WIDTH, 400,
-                             nullptr, nullptr, instance, nullptr);
-    if (!g.hwnd) {
-        if (styled) DeactivateActCtx(0, cookie);
-        return;
-    }
-
-    const int clientHeight = buildControls();
-    if (styled) DeactivateActCtx(0, cookie);
-
-    Settings current = Settings::load(settingsPath);
-    fillControls(current);
-
-    // Size to the controls and center on the monitor under the mouse
-    RECT frame{0, 0, CLIENT_WIDTH, clientHeight};
-    AdjustWindowRectEx(&frame, style, FALSE, exStyle);
-    const int width  = frame.right - frame.left;
-    const int height = frame.bottom - frame.top;
-
+    // Lay out for the monitor under the mouse, where the window will open
     POINT cursor;
     GetCursorPos(&cursor);
-    MONITORINFO monitor{};
-    monitor.cbSize = sizeof(monitor);
-    GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor);
-    const RECT& work = monitor.rcWork;
+    g.dpi  = getDpiForPoint({cursor.x, cursor.y});
+    g.font = createScaledFont(g.dpi);
+
+    g.hwnd = CreateWindowExW(WINDOW_EX_STYLE, WINDOW_CLASS, WINDOW_TITLE, WINDOW_STYLE,
+                             CW_USEDEFAULT, CW_USEDEFAULT, scaled(CLIENT_WIDTH), scaled(400),
+                             nullptr, nullptr, instance, nullptr);
+    if (!g.hwnd) return;
+
+    const int clientHeight = buildStyledControls();
+    fillControls(Settings::load(settingsPath));
+
+    // Size to the controls and center on that monitor
+    const SIZE size = frameSize(clientHeight);
+    const sf::IntRect work = getWorkAreaAt({cursor.x, cursor.y});
     SetWindowPos(g.hwnd, nullptr,
-                 work.left + (work.right - work.left - width) / 2,
-                 work.top + (work.bottom - work.top - height) / 2,
-                 width, height, SWP_NOZORDER);
+                 work.position.x + (work.size.x - size.cx) / 2,
+                 work.position.y + (work.size.y - size.cy) / 2,
+                 size.cx, size.cy, SWP_NOZORDER);
 
     if (icon) {
         SendMessageW(g.hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));

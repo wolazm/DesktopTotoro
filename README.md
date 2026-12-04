@@ -20,6 +20,7 @@ A transparent, interactive C++17 desktop companion and utility widget for Window
   * **Weather Particles**: Realistic raindrops with leaf/umbrella collision dynamics and splash particle mechanics.
   * **Susuwatari**: Soot sprites that float up and transform into Star Candy (Konpeitō) particles.
 * **Tray Icon & Settings**: A system tray icon with media controls, show/hide, "Start with Windows", and quit, plus a **Settings** window for weather, music, hotkeys, and Pomodoro options. Changes apply instantly; window positions are remembered (see [Settings](#settings-settingsini)).
+* **High-DPI Aware**: Renders sharply at any Windows display scale (125%, 150%, 200%...). Windows resize to match each monitor's scaling, including when dragged between monitors with different settings.
 * **Native Win32 Transparency & Dragging**: Uses Chroma Keying (`LWA_COLORKEY`) for borderless transparency and forwards window drag events to the OS via `WM_NCLBUTTONDOWN`.
 * **BFS Flood-Fill Filtering**: Automatically replaces image background artifacts with chroma key masks at runtime while preserving inner white outlines.
 
@@ -232,4 +233,4 @@ Things that only change with the artwork stay in `Config.hpp`: asset paths, spri
 3. **`SFML/Graphics.hpp: No such file or directory`**: SFML isn't at `D:\Libraries\SFML-3.1.0`, or `.vscode/tasks.json` points somewhere else. See [SFML Setup](#sfml-setup-kept-outside-the-repo).
 4. **Weather Temperature Stuck at 82°F**: Check that an API key is available (see [Weather API Key](#weather-api-key)); the console prints `[Info] No OpenWeatherMap API key or city set` otherwise. Newly generated OpenWeatherMap API keys take up to 30–60 minutes to activate on their servers. Check `city` in `settings.ini` (e.g. `London,GB`).
 5. **Launching opens Settings instead of a new Totoro**: Another copy is already running. Look for its tray icon (check the **^** overflow area).
-6. **Totoro is off-screen or lost**: Use **Reset window positions** in the tray menu, or clear `totoro_position` in `settings.ini`.
+6. **Totoro is off-screen or lost**: Use **Reset window positions** in the tray menu, or clear `totoro_position` in `settings.ini`. (Saved positions are pulled back on-screen automatically if your resolution or display scale changed.)

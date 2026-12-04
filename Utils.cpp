@@ -184,6 +184,60 @@ std::string getNowPlayingTitle() {
     return toUtf8(!search.spotify.empty() ? search.spotify : search.youtube);
 }
 
+void enablePerMonitorDpiAwareness() {
+    // Windows 10 1703+: Per-Monitor v2 (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4)
+    using SetContextFn = BOOL(WINAPI*)(HANDLE);
+    auto setContext = reinterpret_cast<SetContextFn>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")));
+    if (setContext && setContext(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)))) return;
+
+    // Windows 8.1+: Per-Monitor v1 (PROCESS_PER_MONITOR_DPI_AWARE = 2)
+    if (HMODULE shcore = LoadLibraryW(L"shcore.dll")) {
+        using SetAwarenessFn = HRESULT(WINAPI*)(int);
+        auto setAwareness = reinterpret_cast<SetAwarenessFn>(reinterpret_cast<void*>(
+            GetProcAddress(shcore, "SetProcessDpiAwareness")));
+        const bool ok = setAwareness && SUCCEEDED(setAwareness(2));
+        FreeLibrary(shcore);
+        if (ok) return;
+    }
+
+    SetProcessDPIAware(); // Vista+: system DPI aware
+}
+
+unsigned int getDpiForPoint(sf::Vector2i screenPoint) {
+    // GetDpiForMonitor lives in shcore.dll (Windows 8.1+); loaded once, kept loaded
+    using GetDpiFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static const GetDpiFn getDpiForMonitor = [] {
+        HMODULE shcore = LoadLibraryW(L"shcore.dll");
+        return shcore ? reinterpret_cast<GetDpiFn>(reinterpret_cast<void*>(GetProcAddress(shcore, "GetDpiForMonitor")))
+                      : nullptr;
+    }();
+
+    if (getDpiForMonitor) {
+        HMONITOR monitor = MonitorFromPoint({screenPoint.x, screenPoint.y}, MONITOR_DEFAULTTONEAREST);
+        UINT dpiX = 0, dpiY = 0;
+        if (SUCCEEDED(getDpiForMonitor(monitor, 0 /* MDT_EFFECTIVE_DPI */, &dpiX, &dpiY)) && dpiX > 0) {
+            return dpiX;
+        }
+    }
+
+    HDC screen = GetDC(nullptr);
+    const int dpi = GetDeviceCaps(screen, LOGPIXELSX);
+    ReleaseDC(nullptr, screen);
+    return dpi > 0 ? static_cast<unsigned int>(dpi) : 96u;
+}
+
+sf::IntRect getWorkAreaAt(sf::Vector2i screenPoint) {
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    HMONITOR monitor = MonitorFromPoint({screenPoint.x, screenPoint.y}, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(monitor, &info)) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &info.rcWork, 0);
+    }
+    const RECT& r = info.rcWork;
+    return sf::IntRect({r.left, r.top}, {r.right - r.left, r.bottom - r.top});
+}
+
 void applyWin32TransparentStyle(sf::WindowHandle handle, sf::Color keyColor) {
     HWND hwnd = static_cast<HWND>(handle);
 
