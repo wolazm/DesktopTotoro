@@ -7,9 +7,18 @@
 #include <random>
 #include <thread>
 #include <atomic>
+#include <mutex>
+#include <condition_variable>
 
 #include "Config.hpp"
 #include "Particles.hpp"
+
+// Weather snapshot produced by the background worker and consumed on the main thread
+struct WeatherReport {
+    bool        isRaining = false;
+    float       tempF     = 82.0f;
+    std::string condition = "Sunny";
+};
 
 // ============================================================================
 // Desktop Companion Class
@@ -23,27 +32,34 @@ public:
     void run();
 
 private:
+    // Initialization Helpers
+    void setupMediaControls(float windowWidth);
+
     // Rendering & Physics Updates
     void updateAnimation(float dt);
     void updateTextureFrame(int frameIndex);
     void updateMarqueeText();
-    void updateCatbusSignText(float dt);
+    void updatePomodoro(float dt);
+    void updateCatbusSignText();
+    void applyPendingWeather();
 
     // Particle Systems
     void drawFlower(const FlowerParticle& flower);
     void drawSootSprite(const SootSprite& soot);
+    void drawCircle(sf::Vector2f center, float radius, sf::Color color);
     void spawnRainSplash(sf::Vector2f hitPos, float bounceDirX = 0.0f);
     void triggerPetEffect(sf::Vector2f clickPos);
 
     // Audio & Playlist Management
     void scanPlaylist();
     bool loadTrack(size_t index, bool startPlaying);
+    size_t randomTrackIndex();
     void toggleMusic();
     void previousTrack();
     void nextTrack();
 
     // Event & Network Threads
-    void processEvents(float dt);
+    void processEvents();
     void startWeatherWorker();
     void render();
 
@@ -59,13 +75,13 @@ private:
     std::optional<sf::Sprite>  m_sprite;
 
     sf::Texture                m_catbusTexture;
-    bool                       m_hasCatbusTexture = false;
     std::optional<sf::Sprite>  m_catbusSprite;
     std::optional<sf::Text>    m_catbusClockText;
+    std::string                m_catbusSignString; // Cached to skip redundant text re-layout
 
     // Pomodoro Timer State
     PomodoroMode               m_pomodoroMode = PomodoroMode::Clock;
-    float                      m_pomodoroTimeRemaining = 25.0f * 60.0f;
+    float                      m_pomodoroTimeRemaining = Config::FOCUS_DURATION_SEC;
     bool                       m_pomodoroRunning = false;
 
     // Font & UI Text
@@ -74,7 +90,6 @@ private:
     bool                       m_hasFont  = false;
     float                      m_textXPos = 0.0f;
     std::string                m_trackName;
-    std::string                m_weatherCondition = "Sunny";
 
     // Audio Player State
     std::vector<std::string>   m_playlist;
@@ -82,22 +97,29 @@ private:
     size_t                     m_currentTrackIndex = 0;
     std::mt19937               m_rng{std::random_device{}()};
 
-    sf::SoundBuffer            m_analysisBuffer;
-    bool                       m_analysisLoaded = false;
+    // Written by the audio thread's effect processor, read each frame for beat detection.
+    // Declared before m_music so it outlives the audio stream during destruction.
+    std::atomic<float>         m_audioRms{0.0f};
     float                      m_audioEnergy    = 0.0f;
     float                      m_beatCooldown   = 0.0f;
-    float                      m_rhythmTimer    = 0.0f;
 
-    // Weather Sync State
-    std::thread                m_weatherThread;
-    std::atomic<bool>          m_isRaining{false};
-    std::atomic<float>         m_currentTemp{82.0f}; 
-    std::atomic<bool>          m_stopWeatherThread{false};
+    // Weather State (main thread only)
+    bool                       m_isRaining = false;
+    float                      m_currentTemp = 82.0f;
+    std::string                m_weatherCondition = "Sunny";
+
+    // Weather Worker Thread Handoff
+    std::thread                    m_weatherThread;
+    std::mutex                     m_weatherMutex;
+    std::condition_variable        m_weatherCv;
+    std::optional<WeatherReport>   m_pendingWeather;   // Guarded by m_weatherMutex
+    bool                           m_stopWeatherThread = false; // Guarded by m_weatherMutex
 
     sf::Clock                  m_animClock;
     sf::Music                  m_music;
     bool                       m_hasAudio    = false;
     bool                       m_wasPlaying  = false;
+    bool                       m_isPlaying   = false; // Cached music status, refreshed once per frame
     float                      m_squishTimer = 0.0f;
     float                      m_hoverTimer  = 0.0f;
 
@@ -106,6 +128,11 @@ private:
     std::vector<SootSprite>     m_sootSprites;
     std::vector<RainDrop>       m_raindrops;
     std::vector<RainSplash>     m_splashes;
+
+    // Reusable Draw Resources (avoid per-particle shape allocations)
+    sf::CircleShape            m_circleBrush;
+    sf::ConvexShape            m_starShape;
+    sf::VertexArray            m_rainVertices{sf::PrimitiveType::Triangles};
 
     // UI Shapes (Media Control Buttons)
     sf::CircleShape            m_playBg;

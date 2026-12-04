@@ -2,13 +2,12 @@
 #include <windows.h>
 #include <wininet.h>
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
+#include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <vector>
-#include <queue>
-
-#pragma comment(lib, "wininet.lib")
 
 std::string getCurrentTimeString() {
     auto now = std::chrono::system_clock::now();
@@ -19,6 +18,17 @@ std::string getCurrentTimeString() {
     std::ostringstream ss;
     ss << std::put_time(&localTime, "%I:%M %p");
     return ss.str();
+}
+
+std::string loadWeatherApiKey(const std::string& keyFilePath) {
+    if (const char* envKey = std::getenv("OPENWEATHER_API_KEY"); envKey && *envKey) {
+        return envKey;
+    }
+
+    std::ifstream file(keyFilePath);
+    std::string key;
+    file >> key; // First whitespace-delimited token; tolerates trailing newlines
+    return key;
 }
 
 std::string fetchURL(const std::string& host, const std::string& path) {
@@ -33,11 +43,10 @@ std::string fetchURL(const std::string& host, const std::string& path) {
 
     std::string response;
     if (::HttpSendRequestA(hRequest, NULL, 0, NULL, 0)) {
-        char buffer[1024];
+        char buffer[4096];
         DWORD bytesRead = 0;
-        while (::InternetReadFile(hRequest, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0) {
-            buffer[bytesRead] = '\0';
-            response += buffer;
+        while (::InternetReadFile(hRequest, buffer, sizeof(buffer), &bytesRead) && bytesRead > 0) {
+            response.append(buffer, bytesRead);
         }
     }
 
@@ -95,7 +104,7 @@ void applyWin32TransparentStyle(sf::WindowHandle handle, sf::Color keyColor) {
     COLORREF chromaKey = RGB(keyColor.r, keyColor.g, keyColor.b);
     SetLayeredWindowAttributes(hwnd, chromaKey, 0, LWA_COLORKEY);
 
-    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, 
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 }
 
@@ -103,50 +112,48 @@ void replaceBackgroundWithChromaKey(sf::Image& image, sf::Color fillKey) {
     const sf::Vector2u size = image.getSize();
     if (size.x == 0 || size.y == 0) return;
 
-    std::vector<std::vector<bool>> visited(size.x, std::vector<bool>(size.y, false));
-    std::queue<sf::Vector2u> searchQueue;
+    const unsigned int width  = size.x;
+    const unsigned int height = size.y;
 
-    for (unsigned int x = 0; x < size.x; ++x) {
-        searchQueue.push({x, 0});
-        searchQueue.push({x, size.y - 1});
-        visited[x][0] = true;
-        visited[x][size.y - 1] = true;
-    }
-    for (unsigned int y = 0; y < size.y; ++y) {
-        searchQueue.push({0, y});
-        searchQueue.push({size.x - 1, y});
-        visited[0][y] = true;
-        visited[size.x - 1][y] = true;
-    }
+    // Flat row-major visited bitmap and an explicit stack: far cheaper than
+    // vector<vector<bool>> + std::queue on multi-megapixel sprite sheets
+    std::vector<std::uint8_t> visited(static_cast<std::size_t>(width) * height, 0);
+    std::vector<sf::Vector2u> stack;
+    stack.reserve(static_cast<std::size_t>(width + height) * 2);
 
-    const int dx[] = { 1, -1, 0, 0 };
-    const int dy[] = { 0, 0, 1, -1 };
-
-    while (!searchQueue.empty()) {
-        const sf::Vector2u current = searchQueue.front();
-        searchQueue.pop();
-
-        sf::Color pixel = image.getPixel(current);
-
-        bool isWhiteOrGrayBg   = (pixel.r > 180 && pixel.g > 180 && pixel.b > 180);
-        bool isCheckerboardGray = (pixel.r == 204 && pixel.g == 204 && pixel.b == 204) ||
-                                 (pixel.r == 153 && pixel.g == 153 && pixel.b == 153);
-
-        if (isWhiteOrGrayBg || isCheckerboardGray) {
-            image.setPixel(current, fillKey);
-
-            for (int i = 0; i < 4; ++i) {
-                int nx = static_cast<int>(current.x) + dx[i];
-                int ny = static_cast<int>(current.y) + dy[i];
-
-                if (nx >= 0 && nx < static_cast<int>(size.x) &&
-                    ny >= 0 && ny < static_cast<int>(size.y)) {
-                    if (!visited[nx][ny]) {
-                        visited[nx][ny] = true;
-                        searchQueue.push({static_cast<unsigned int>(nx), static_cast<unsigned int>(ny)});
-                    }
-                }
-            }
+    auto seed = [&](unsigned int x, unsigned int y) {
+        std::uint8_t& v = visited[static_cast<std::size_t>(y) * width + x];
+        if (!v) {
+            v = 1;
+            stack.push_back({x, y});
         }
+    };
+
+    for (unsigned int x = 0; x < width; ++x) {
+        seed(x, 0);
+        seed(x, height - 1);
+    }
+    for (unsigned int y = 0; y < height; ++y) {
+        seed(0, y);
+        seed(width - 1, y);
+    }
+
+    while (!stack.empty()) {
+        const sf::Vector2u current = stack.back();
+        stack.pop_back();
+
+        const sf::Color pixel = image.getPixel(current);
+
+        // Near-white/light-gray backgrounds; also covers 204-gray checkerboards
+        bool isWhiteOrGrayBg    = (pixel.r > 180 && pixel.g > 180 && pixel.b > 180);
+        bool isCheckerboardGray = (pixel.r == 153 && pixel.g == 153 && pixel.b == 153);
+        if (!isWhiteOrGrayBg && !isCheckerboardGray) continue;
+
+        image.setPixel(current, fillKey);
+
+        if (current.x + 1 < width)  seed(current.x + 1, current.y);
+        if (current.x > 0)          seed(current.x - 1, current.y);
+        if (current.y + 1 < height) seed(current.x, current.y + 1);
+        if (current.y > 0)          seed(current.x, current.y - 1);
     }
 }

@@ -1,7 +1,7 @@
 /**
  * @file DesktopCompanion.cpp
  *  Implementation of the DesktopCompanion main application controller.
- * 
+ *
  * Manages the dual-window lifecycle (Totoro Main Window & Catbus Standalone Clock),
  * Win32 borderless transparent window integration, OpenWeatherMap background worker,
  * SFML 3 event processing, dynamic audio-reactive visuals, and particle systems.
@@ -16,8 +16,61 @@
 #include <iomanip>
 #include <sstream>
 #include <filesystem>
+#include <chrono>
 
 namespace fs = std::filesystem;
+
+namespace {
+    constexpr float PI = 3.14159265f;
+
+    // Removes every element matching pred (single O(n) pass instead of repeated erase)
+    template <typename T, typename Pred>
+    void eraseIf(std::vector<T>& vec, Pred pred) {
+        vec.erase(std::remove_if(vec.begin(), vec.end(), pred), vec.end());
+    }
+
+    bool isAudioExtension(const fs::path& path) {
+        std::string ext = path.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return ext == ".mp3" || ext == ".wav" || ext == ".ogg" || ext == ".flac";
+    }
+
+    // Loads an image, keys out its background, and uploads it as a texture
+    bool loadChromaKeyedTexture(const std::string& path, sf::Texture& texture) {
+        sf::Image image;
+        if (!image.loadFromFile(path)) return false;
+        replaceBackgroundWithChromaKey(image, Config::CHROMA_KEY);
+        return texture.loadFromImage(image);
+    }
+
+    void styleButtonBg(sf::CircleShape& bg, float radius, float outline, sf::Vector2f pos) {
+        bg.setRadius(radius);
+        bg.setOrigin({radius, radius});
+        bg.setFillColor(sf::Color(0, 0, 0, 200));
+        bg.setOutlineColor(sf::Color::White);
+        bg.setOutlineThickness(outline);
+        bg.setPosition(pos);
+    }
+
+    void styleTriangle(sf::ConvexShape& tri, sf::Vector2f p0, sf::Vector2f p1, sf::Vector2f p2,
+                       sf::Vector2f origin, sf::Vector2f pos) {
+        tri.setPointCount(3);
+        tri.setPoint(0, p0);
+        tri.setPoint(1, p1);
+        tri.setPoint(2, p2);
+        tri.setOrigin(origin);
+        tri.setFillColor(sf::Color::White);
+        tri.setPosition(pos);
+    }
+
+    void styleBar(sf::RectangleShape& bar, sf::Vector2f size, sf::Vector2f pos) {
+        bar.setSize(size);
+        bar.setFillColor(sf::Color::White);
+        bar.setOrigin({size.x / 2.0f, size.y / 2.0f});
+        bar.setPosition(pos);
+    }
+}
 
 // =============================================================================
 // Lifecycle & Destructor
@@ -25,11 +78,15 @@ namespace fs = std::filesystem;
 
 /**
  *  Destructor for DesktopCompanion.
- * Ensures the OpenWeatherMap worker thread is safely flagged to stop and joined
- * before destruction to prevent dangling thread exceptions or memory leaks.
+ * Wakes the OpenWeatherMap worker thread immediately and joins it before
+ * destruction to prevent dangling thread exceptions.
  */
 DesktopCompanion::~DesktopCompanion() {
-    m_stopWeatherThread = true;
+    {
+        std::lock_guard<std::mutex> lock(m_weatherMutex);
+        m_stopWeatherThread = true;
+    }
+    m_weatherCv.notify_all();
     if (m_weatherThread.joinable()) {
         m_weatherThread.join();
     }
@@ -47,49 +104,35 @@ bool DesktopCompanion::initialize() {
     // -------------------------------------------------------------------------
     // 1. Load Main Totoro Sprite Sheets & Chroma Key Processing
     // -------------------------------------------------------------------------
-    sf::Image rawIdleImage;
-    if (!rawIdleImage.loadFromFile(Config::SPRITE_SHEET_PATH)) {
+    if (!loadChromaKeyedTexture(Config::SPRITE_SHEET_PATH, m_idleTexture)) {
         std::cerr << "[Error] Failed to load sprite sheet: " << Config::SPRITE_SHEET_PATH << std::endl;
         return false;
     }
-    // Convert green-screen chroma key pixels into full transparency (0 Alpha)
-    replaceBackgroundWithChromaKey(rawIdleImage, Config::CHROMA_KEY);
-    if (!m_idleTexture.loadFromImage(rawIdleImage)) {
-        std::cerr << "[Error] Failed to convert idle image to texture." << std::endl;
-        return false;
-    }
 
-    // Attempt to load rain variant sprite sheet; fall back to idle texture if unavailable
-    sf::Image rawRainImage;
-    if (rawRainImage.loadFromFile(Config::RAIN_SPRITE_SHEET_PATH)) {
-        replaceBackgroundWithChromaKey(rawRainImage, Config::CHROMA_KEY);
-        if (m_rainTexture.loadFromImage(rawRainImage)) {
-            m_hasRainTexture = true;
-        }
-    } else {
-        m_rainTexture = m_idleTexture;
-    }
+    // Rain variant is optional; the idle texture is used whenever it is unavailable
+    m_hasRainTexture = loadChromaKeyedTexture(Config::RAIN_SPRITE_SHEET_PATH, m_rainTexture);
 
     // Populate local playlist from audio directories
     scanPlaylist();
 
     // Calculate individual sprite frame dimensions based on grid parameters
-    const sf::Vector2u totalSize = rawIdleImage.getSize();
-    m_frameWidth  = totalSize.x / Config::GRID_COLS;
-    m_frameHeight = totalSize.y / Config::GRID_ROWS;
+    const sf::Vector2u totalSize = m_idleTexture.getSize();
+    m_frameWidth  = static_cast<int>(totalSize.x) / Config::GRID_COLS;
+    m_frameHeight = static_cast<int>(totalSize.y) / Config::GRID_ROWS;
     m_totalFrames = Config::GRID_COLS * Config::GRID_ROWS;
 
-    const float spriteWidth  = static_cast<float>(m_frameWidth * Config::SCALE_FACTOR);
-    const float spriteHeight = static_cast<float>(m_frameHeight * Config::SCALE_FACTOR);
+    const float spriteWidth  = static_cast<float>(m_frameWidth) * Config::SCALE_FACTOR;
+    const float spriteHeight = static_cast<float>(m_frameHeight) * Config::SCALE_FACTOR;
 
     // Calculate window bounds with additional top padding for floating UI/Marquee
     const float windowWidth  = spriteWidth;
     const float windowHeight = spriteHeight + Config::TOP_PADDING;
 
     // Create primary borderless SFML window using SFML 3 Vector2u mode syntax
-    m_window.create(sf::VideoMode({static_cast<unsigned int>(windowWidth), 
-                                   static_cast<unsigned int>(windowHeight)}), 
+    m_window.create(sf::VideoMode({static_cast<unsigned int>(windowWidth),
+                                   static_cast<unsigned int>(windowHeight)}),
                     "Totoro Companion", sf::Style::None);
+    // Only the main window is throttled; limiting both would sleep twice per loop
     m_window.setFramerateLimit(Config::TARGET_FPS);
 
     // Position window at bottom-right corner of desktop work area (above taskbar)
@@ -115,7 +158,7 @@ bool DesktopCompanion::initialize() {
     if (m_font.openFromFile(Config::FONT_PATH)) {
         m_hasFont = true;
         m_catbusClockText.emplace(m_font, "", 16);
-        m_catbusClockText->setFillColor(sf::Color(255, 235, 170)); 
+        m_catbusClockText->setFillColor(sf::Color(255, 235, 170));
         m_catbusClockText->setOutlineColor(sf::Color(20, 10, 5));
         m_catbusClockText->setOutlineThickness(1.5f);
     }
@@ -123,116 +166,35 @@ bool DesktopCompanion::initialize() {
     // -------------------------------------------------------------------------
     // 2. Initialize Standalone Catbus Clock Window
     // -------------------------------------------------------------------------
-    sf::Image rawCatbusImage;
-    if (rawCatbusImage.loadFromFile(Config::CATBUS_SPRITE_PATH)) {
-        replaceBackgroundWithChromaKey(rawCatbusImage, Config::CHROMA_KEY);
-        if (m_catbusTexture.loadFromImage(rawCatbusImage)) {
-            m_hasCatbusTexture = true;
+    if (loadChromaKeyedTexture(Config::CATBUS_SPRITE_PATH, m_catbusTexture)) {
+        const sf::Vector2u catbusSize = m_catbusTexture.getSize();
+        float clockScale  = Config::CATBUS_STANDALONE_WIDTH / static_cast<float>(catbusSize.x);
+        float clockHeight = static_cast<float>(catbusSize.y) * clockScale;
 
-            const sf::Vector2u catbusSize = m_catbusTexture.getSize();
-            float clockScale = Config::CATBUS_STANDALONE_WIDTH / static_cast<float>(catbusSize.x);
-            float clockHeight = static_cast<float>(catbusSize.y) * clockScale;
+        m_clockWindow.create(sf::VideoMode({static_cast<unsigned int>(Config::CATBUS_STANDALONE_WIDTH),
+                                            static_cast<unsigned int>(clockHeight)}),
+                             "Catbus Clock", sf::Style::None);
 
-            m_clockWindow.create(sf::VideoMode({static_cast<unsigned int>(Config::CATBUS_STANDALONE_WIDTH), 
-                                                static_cast<unsigned int>(clockHeight)}), 
-                                 "Catbus Clock", sf::Style::None);
-            m_clockWindow.setFramerateLimit(Config::TARGET_FPS);
-            
-            // Position Catbus directly above Totoro's main window
-            m_clockWindow.setPosition({mainX + static_cast<int>((windowWidth - Config::CATBUS_STANDALONE_WIDTH) / 2.0f), 
-                                       mainY - static_cast<int>(clockHeight) - 10});
+        // Position Catbus directly above Totoro's main window
+        m_clockWindow.setPosition({mainX + static_cast<int>((windowWidth - Config::CATBUS_STANDALONE_WIDTH) / 2.0f),
+                                   mainY - static_cast<int>(clockHeight) - 10});
 
-            applyWin32TransparentStyle(m_clockWindow.getNativeHandle(), Config::CHROMA_KEY);
+        applyWin32TransparentStyle(m_clockWindow.getNativeHandle(), Config::CHROMA_KEY);
 
-            m_catbusSprite.emplace(m_catbusTexture);
-            m_catbusSprite->setScale({clockScale, clockScale});
-            m_catbusSprite->setPosition({0.0f, 0.0f});
-        }
+        m_catbusSprite.emplace(m_catbusTexture);
+        m_catbusSprite->setScale({clockScale, clockScale});
     }
 
     // Pick random initial track if playlist is non-empty
     if (!m_playlist.empty()) {
-        std::uniform_int_distribution<size_t> dist(0, m_playlist.size() - 1);
-        size_t initialIndex = dist(m_rng);
-        loadTrack(initialIndex, false);
+        loadTrack(randomTrackIndex(), false);
     }
 
     // -------------------------------------------------------------------------
-    // 3. Media Controls UI Setup (Play/Pause, Prev, Next buttons)
+    // 3. Media Controls UI & Reusable Particle Shapes
     // -------------------------------------------------------------------------
-    const float centerPointX = (windowWidth / 2.0f) + 18.0f; 
-    const float topPointY    = Config::TOP_PADDING + 22.0f; 
-    const float buttonOffset = 42.0f;                        
-
-    // Play/Pause central button background
-    m_playBg.setRadius(20.0f);
-    m_playBg.setOrigin({20.0f, 20.0f});
-    m_playBg.setFillColor(sf::Color(0, 0, 0, 200));
-    m_playBg.setOutlineColor(sf::Color::White);
-    m_playBg.setOutlineThickness(2.0f);
-    m_playBg.setPosition({centerPointX, topPointY});
-
-    // Play icon triangle
-    m_playIcon.setPointCount(3);
-    m_playIcon.setPoint(0, {0.0f, -8.0f});
-    m_playIcon.setPoint(1, {0.0f, 8.0f});
-    m_playIcon.setPoint(2, {12.0f, 0.0f});
-    m_playIcon.setOrigin({4.0f, 0.0f});
-    m_playIcon.setFillColor(sf::Color::White);
-    m_playIcon.setPosition({centerPointX, topPointY});
-
-    // Pause icon twin bars
-    m_pauseBar1.setSize({4.0f, 16.0f});
-    m_pauseBar1.setFillColor(sf::Color::White);
-    m_pauseBar1.setOrigin({2.0f, 8.0f});
-    m_pauseBar1.setPosition({centerPointX - 4.0f, topPointY});
-
-    m_pauseBar2.setSize({4.0f, 16.0f});
-    m_pauseBar2.setFillColor(sf::Color::White);
-    m_pauseBar2.setOrigin({2.0f, 8.0f});
-    m_pauseBar2.setPosition({centerPointX + 4.0f, topPointY});
-
-    // Previous track button UI
-    m_prevBg.setRadius(14.0f);
-    m_prevBg.setOrigin({14.0f, 14.0f});
-    m_prevBg.setFillColor(sf::Color(0, 0, 0, 200));
-    m_prevBg.setOutlineColor(sf::Color::White);
-    m_prevBg.setOutlineThickness(1.5f);
-    m_prevBg.setPosition({centerPointX - buttonOffset, topPointY});
-
-    m_prevTriangle.setPointCount(3);
-    m_prevTriangle.setPoint(0, {0.0f, -6.0f});
-    m_prevTriangle.setPoint(1, {0.0f, 6.0f});
-    m_prevTriangle.setPoint(2, {-8.0f, 0.0f});
-    m_prevTriangle.setOrigin({-2.5f, 0.0f});
-    m_prevTriangle.setFillColor(sf::Color::White);
-    m_prevTriangle.setPosition({centerPointX - buttonOffset, topPointY});
-
-    m_prevBar.setSize({2.5f, 11.0f});
-    m_prevBar.setFillColor(sf::Color::White);
-    m_prevBar.setOrigin({1.25f, 5.5f});
-    m_prevBar.setPosition({centerPointX - buttonOffset - 5.0f, topPointY});
-
-    // Next track button UI
-    m_nextBg.setRadius(14.0f);
-    m_nextBg.setOrigin({14.0f, 14.0f});
-    m_nextBg.setFillColor(sf::Color(0, 0, 0, 200));
-    m_nextBg.setOutlineColor(sf::Color::White);
-    m_nextBg.setOutlineThickness(1.5f);
-    m_nextBg.setPosition({centerPointX + buttonOffset, topPointY});
-
-    m_nextTriangle.setPointCount(3);
-    m_nextTriangle.setPoint(0, {0.0f, -6.0f});
-    m_nextTriangle.setPoint(1, {0.0f, 6.0f});
-    m_nextTriangle.setPoint(2, {8.0f, 0.0f});
-    m_nextTriangle.setOrigin({2.5f, 0.0f});
-    m_nextTriangle.setFillColor(sf::Color::White);
-    m_nextTriangle.setPosition({centerPointX + buttonOffset, topPointY});
-
-    m_nextBar.setSize({2.5f, 11.0f});
-    m_nextBar.setFillColor(sf::Color::White);
-    m_nextBar.setOrigin({1.25f, 5.5f});
-    m_nextBar.setPosition({centerPointX + buttonOffset + 5.0f, topPointY});
+    setupMediaControls(windowWidth);
+    m_starShape.setPointCount(12);
 
     // -------------------------------------------------------------------------
     // 4. Background Workers
@@ -240,6 +202,34 @@ bool DesktopCompanion::initialize() {
     startWeatherWorker();
 
     return true;
+}
+
+/**
+ *  Builds the hover media control buttons (Play/Pause, Prev, Next).
+ * @param windowWidth Main window width used to center the control row.
+ */
+void DesktopCompanion::setupMediaControls(float windowWidth) {
+    const float centerX      = (windowWidth / 2.0f) + 18.0f;
+    const float topY         = Config::TOP_PADDING + 22.0f;
+    const float buttonOffset = 42.0f;
+    const float prevX        = centerX - buttonOffset;
+    const float nextX        = centerX + buttonOffset;
+
+    // Play/Pause central button
+    styleButtonBg(m_playBg, 20.0f, 2.0f, {centerX, topY});
+    styleTriangle(m_playIcon, {0.0f, -8.0f}, {0.0f, 8.0f}, {12.0f, 0.0f}, {4.0f, 0.0f}, {centerX, topY});
+    styleBar(m_pauseBar1, {4.0f, 16.0f}, {centerX - 4.0f, topY});
+    styleBar(m_pauseBar2, {4.0f, 16.0f}, {centerX + 4.0f, topY});
+
+    // Previous track button
+    styleButtonBg(m_prevBg, 14.0f, 1.5f, {prevX, topY});
+    styleTriangle(m_prevTriangle, {0.0f, -6.0f}, {0.0f, 6.0f}, {-8.0f, 0.0f}, {-2.5f, 0.0f}, {prevX, topY});
+    styleBar(m_prevBar, {2.5f, 11.0f}, {prevX - 5.0f, topY});
+
+    // Next track button
+    styleButtonBg(m_nextBg, 14.0f, 1.5f, {nextX, topY});
+    styleTriangle(m_nextTriangle, {0.0f, -6.0f}, {0.0f, 6.0f}, {8.0f, 0.0f}, {2.5f, 0.0f}, {nextX, topY});
+    styleBar(m_nextBar, {2.5f, 11.0f}, {nextX + 5.0f, topY});
 }
 
 // =============================================================================
@@ -253,7 +243,7 @@ void DesktopCompanion::run() {
     sf::Clock deltaClock;
     while (m_window.isOpen()) {
         float dt = deltaClock.restart().asSeconds();
-        processEvents(dt);
+        processEvents();
         updateAnimation(dt);
         render();
     }
@@ -269,11 +259,10 @@ void DesktopCompanion::run() {
 void DesktopCompanion::updateMarqueeText() {
     if (!m_hasFont) return;
 
-    int tempF = static_cast<int>(std::round(m_currentTemp.load()));
-    std::string condition = m_weatherCondition;
+    int tempF = static_cast<int>(std::round(m_currentTemp));
 
-    std::string rawText = m_trackName + "   |   " + Config::DISPLAY_CITY_NAME + 
-                          "  :  " + std::to_string(tempF) + "\xC2\xB0" + "F  (" + condition + ")";
+    std::string rawText = m_trackName + "   |   " + Config::DISPLAY_CITY_NAME +
+                          "  :  " + std::to_string(tempF) + "\xC2\xB0" + "F  (" + m_weatherCondition + ")";
 
     m_trackText.emplace(m_font, sf::String::fromUtf8(rawText.begin(), rawText.end()), 18);
     m_trackText->setFillColor(sf::Color::White);
@@ -282,36 +271,44 @@ void DesktopCompanion::updateMarqueeText() {
 }
 
 /**
- *  Updates the Catbus destination sign string based on Pomodoro mode or clock time.
+ *  Advances the Pomodoro countdown while a Focus/Break session is running.
  * @param dt Delta time in seconds since the last frame.
  */
-void DesktopCompanion::updateCatbusSignText(float dt) {
-    if (!m_hasFont || !m_catbusClockText || !m_clockWindow.isOpen()) return;
+void DesktopCompanion::updatePomodoro(float dt) {
+    if (m_pomodoroMode == PomodoroMode::Clock || !m_pomodoroRunning) return;
+
+    m_pomodoroTimeRemaining -= dt;
+    if (m_pomodoroTimeRemaining <= 0.0f) {
+        m_pomodoroTimeRemaining = 0.0f;
+        m_pomodoroRunning = false;
+    }
+}
+
+/**
+ *  Updates the Catbus destination sign string based on Pomodoro mode or clock time.
+ * Text layout is only recomputed when the displayed string actually changes.
+ */
+void DesktopCompanion::updateCatbusSignText() {
+    if (!m_catbusClockText || !m_clockWindow.isOpen()) return;
 
     std::string displayText;
 
     if (m_pomodoroMode == PomodoroMode::Clock) {
         displayText = getCurrentTimeString();
     } else {
-        // Countdown timer state management
-        if (m_pomodoroRunning && m_pomodoroTimeRemaining > 0.0f) {
-            m_pomodoroTimeRemaining -= dt;
-            if (m_pomodoroTimeRemaining <= 0.0f) {
-                m_pomodoroTimeRemaining = 0.0f;
-                m_pomodoroRunning = false;
-            }
-        }
-
         int totalSec = static_cast<int>(std::ceil(m_pomodoroTimeRemaining));
         int mins = totalSec / 60;
         int secs = totalSec % 60;
 
         std::ostringstream ss;
-        std::string label = (m_pomodoroMode == PomodoroMode::Focus) ? "FOCUS " : "REST ";
-        ss << label << std::setw(2) << std::setfill('0') << mins << ":" 
+        ss << ((m_pomodoroMode == PomodoroMode::Focus) ? "FOCUS " : "REST ")
+           << std::setw(2) << std::setfill('0') << mins << ":"
            << std::setw(2) << std::setfill('0') << secs;
         displayText = ss.str();
     }
+
+    if (displayText == m_catbusSignString) return;
+    m_catbusSignString = displayText;
 
     m_catbusClockText->setString(sf::String::fromUtf8(displayText.begin(), displayText.end()));
 
@@ -327,6 +324,17 @@ void DesktopCompanion::updateCatbusSignText(float dt) {
 // =============================================================================
 // Helper Graphics & Effects
 // =============================================================================
+
+/**
+ *  Draws a filled circle using the shared reusable brush shape.
+ */
+void DesktopCompanion::drawCircle(sf::Vector2f center, float radius, sf::Color color) {
+    m_circleBrush.setRadius(radius);
+    m_circleBrush.setOrigin({radius, radius});
+    m_circleBrush.setPosition(center);
+    m_circleBrush.setFillColor(color);
+    m_window.draw(m_circleBrush);
+}
 
 /**
  *  Procedurally renders a 5-petal flower particle for pet/click interactions.
@@ -348,22 +356,13 @@ void DesktopCompanion::drawFlower(const FlowerParticle& flower) {
 
     // Draw surrounding petals
     for (int i = 0; i < PETAL_COUNT; ++i) {
-        float angle = (i * 2.0f * 3.14159f / PETAL_COUNT) + (flower.rotation * 3.14159f / 180.0f);
+        float angle = (i * 2.0f * PI / PETAL_COUNT) + (flower.rotation * PI / 180.0f);
         sf::Vector2f petalPos = flower.position + sf::Vector2f(std::cos(angle), std::sin(angle)) * petalDistance;
-
-        sf::CircleShape petal(petalRadius);
-        petal.setOrigin({petalRadius, petalRadius});
-        petal.setPosition(petalPos);
-        petal.setFillColor(petalCol);
-        m_window.draw(petal);
+        drawCircle(petalPos, petalRadius, petalCol);
     }
 
     // Draw central flower core
-    sf::CircleShape center(centerRadius);
-    center.setOrigin({centerRadius, centerRadius});
-    center.setPosition(flower.position);
-    center.setFillColor(centerCol);
-    m_window.draw(center);
+    drawCircle(flower.position, centerRadius, centerCol);
 }
 
 /**
@@ -380,11 +379,10 @@ void DesktopCompanion::spawnRainSplash(sf::Vector2f hitPos, float bounceDirX) {
     int count = countDist(m_rng);
     for (int i = 0; i < count; ++i) {
         RainSplash splash;
-        splash.position    = hitPos;
-        splash.velocity    = { vxDist(m_rng), vyDist(m_rng) };
-        splash.size        = sizeDist(m_rng);
-        splash.lifetime    = 0.18f;
-        splash.maxLifetime = 0.18f;
+        splash.position = hitPos;
+        splash.velocity = { vxDist(m_rng), vyDist(m_rng) };
+        splash.size     = sizeDist(m_rng);
+        splash.lifetime = 0.18f;
         m_splashes.push_back(splash);
     }
 }
@@ -395,25 +393,55 @@ void DesktopCompanion::spawnRainSplash(sf::Vector2f hitPos, float bounceDirX) {
 
 /**
  *  Launches dedicated background thread for OpenWeatherMap HTTP API updates via WinINet.
+ * The worker never touches UI state; it posts a WeatherReport that the main
+ * thread picks up in applyPendingWeather().
  */
 void DesktopCompanion::startWeatherWorker() {
-    m_weatherThread = std::thread([this]() {
+    const std::string apiKey = loadWeatherApiKey(Config::WEATHER_API_KEY_FILE);
+    if (apiKey.empty()) {
+        std::cout << "[Info] No OpenWeatherMap API key found (" << Config::WEATHER_API_KEY_FILE
+                  << " or OPENWEATHER_API_KEY); live weather disabled." << std::endl;
+        return;
+    }
+
+    m_weatherThread = std::thread([this, apiKey]() {
+        const std::string path = "/data/2.5/weather?q=" + Config::CITY_NAME + "&appid=" + apiKey + "&units=imperial";
+
+        std::unique_lock<std::mutex> lock(m_weatherMutex);
         while (!m_stopWeatherThread) {
-            if (!Config::WEATHER_API_KEY.empty() && Config::WEATHER_API_KEY != "YOUR_OPENWEATHERMAP_API_KEY") {
-                std::string path = "/data/2.5/weather?q=" + Config::CITY_NAME + "&appid=" + Config::WEATHER_API_KEY + "&units=imperial";
-                std::string json = fetchURL("api.openweathermap.org", path);
-                m_isRaining = parseIsRaining(json);
-                m_currentTemp = parseTemperature(json);
-                m_weatherCondition = parseWeatherCondition(json);
-                updateMarqueeText();
+            lock.unlock();
+            std::string json = fetchURL("api.openweathermap.org", path);
+            lock.lock();
+
+            // Only publish real readings; keep previous values on network/API errors
+            if (json.find("\"temp\":") != std::string::npos) {
+                m_pendingWeather = WeatherReport{ parseIsRaining(json),
+                                                  parseTemperature(json),
+                                                  parseWeatherCondition(json) };
             }
 
-            // Sleep in 1-second increments to stay responsive to thread interruption
-            for (int i = 0; i < Config::WEATHER_UPDATE_INTERVAL_SEC && !m_stopWeatherThread; ++i) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-            }
+            // Sleep until the next poll, waking immediately on shutdown
+            m_weatherCv.wait_for(lock, std::chrono::seconds(Config::WEATHER_UPDATE_INTERVAL_SEC),
+                                 [this] { return m_stopWeatherThread; });
         }
     });
+}
+
+/**
+ *  Applies the latest weather report posted by the worker thread (main thread only).
+ */
+void DesktopCompanion::applyPendingWeather() {
+    std::optional<WeatherReport> report;
+    {
+        std::lock_guard<std::mutex> lock(m_weatherMutex);
+        report.swap(m_pendingWeather);
+    }
+    if (!report) return;
+
+    m_isRaining        = report->isRaining;
+    m_currentTemp      = report->tempF;
+    m_weatherCondition = std::move(report->condition);
+    updateMarqueeText();
 }
 
 // =============================================================================
@@ -421,38 +449,25 @@ void DesktopCompanion::startWeatherWorker() {
 // =============================================================================
 
 /**
- *  Scans directories (`music/`, `assets/`, fallback) for valid audio files.
+ *  Scans directories (`assets/music/`, `assets/`, fallback) for valid audio files.
  */
 void DesktopCompanion::scanPlaylist() {
     m_playlist.clear();
 
-    if (fs::exists(Config::MUSIC_DIR) && fs::is_directory(Config::MUSIC_DIR)) {
-        for (const auto& entry : fs::directory_iterator(Config::MUSIC_DIR)) {
-            if (entry.is_regular_file()) {
-                std::string ext = entry.path().extension().string();
-                std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    auto collectFrom = [this](const std::string& dir) {
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec)) return;
 
-                if (ext == ".mp3" || ext == ".wav" || ext == ".ogg" || ext == ".flac") {
-                    m_playlist.push_back(entry.path().string());
-                }
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (entry.is_regular_file() && isAudioExtension(entry.path())) {
+                m_playlist.push_back(entry.path().string());
             }
         }
         std::sort(m_playlist.begin(), m_playlist.end());
-    }
+    };
 
-    if (m_playlist.empty() && fs::exists("assets/") && fs::is_directory("assets/")) {
-        for (const auto& entry : fs::directory_iterator("assets/")) {
-            if (entry.is_regular_file()) {
-                std::string ext = entry.path().extension().string();
-                std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-
-                if (ext == ".mp3" || ext == ".wav" || ext == ".ogg" || ext == ".flac") {
-                    m_playlist.push_back(entry.path().string());
-                }
-            }
-        }
-        std::sort(m_playlist.begin(), m_playlist.end());
-    }
+    collectFrom(Config::MUSIC_DIR);
+    if (m_playlist.empty()) collectFrom("assets/");
 
     if (m_playlist.empty() && fs::exists(Config::SINGLE_AUDIO_FALLBACK)) {
         m_playlist.push_back(Config::SINGLE_AUDIO_FALLBACK);
@@ -460,7 +475,7 @@ void DesktopCompanion::scanPlaylist() {
 }
 
 /**
- *  Loads a music track by playlist index and prepares PCM analysis buffer.
+ *  Loads a music track by playlist index and attaches the beat-analysis tap.
  * @param index Playlist index.
  * @param startPlaying Immediate playback flag.
  * @return True if loaded successfully, false otherwise.
@@ -476,8 +491,25 @@ bool DesktopCompanion::loadTrack(size_t index, bool startPlaying) {
         return false;
     }
 
-    // Load PCM sample data into memory buffer for beat detection RMS analysis
-    m_analysisLoaded = m_analysisBuffer.loadFromFile(path);
+    // Measure RMS on the audio thread as samples stream through, instead of
+    // decoding the whole file into a second buffer (hundreds of MB for long mixes)
+    m_audioRms.store(0.0f, std::memory_order_relaxed);
+    m_music.setEffectProcessor([this](const float* inputFrames, unsigned int& inputFrameCount,
+                                      float* outputFrames, unsigned int& outputFrameCount,
+                                      unsigned int frameChannelCount) {
+        const unsigned int sampleCount = outputFrameCount * frameChannelCount;
+        double sumSquare = 0.0;
+        for (unsigned int i = 0; i < sampleCount; ++i) {
+            const float sample = inputFrames ? inputFrames[i] : 0.0f; // Silence if no input
+            outputFrames[i] = sample;                                // Pass-through
+            sumSquare += static_cast<double>(sample) * sample;
+        }
+        inputFrameCount = outputFrameCount;
+
+        if (sampleCount > 0) {
+            m_audioRms.store(static_cast<float>(std::sqrt(sumSquare / sampleCount)), std::memory_order_relaxed);
+        }
+    });
 
     m_music.setLooping(false);
 
@@ -490,12 +522,18 @@ bool DesktopCompanion::loadTrack(size_t index, bool startPlaying) {
 
     if (startPlaying) {
         m_music.play();
-        m_wasPlaying = true;
-    } else {
-        m_wasPlaying = false;
     }
+    m_wasPlaying = startPlaying;
 
     return true;
+}
+
+/**
+ *  Returns a uniformly random playlist index (playlist must be non-empty).
+ */
+size_t DesktopCompanion::randomTrackIndex() {
+    std::uniform_int_distribution<size_t> dist(0, m_playlist.size() - 1);
+    return dist(m_rng);
 }
 
 /**
@@ -506,14 +544,14 @@ void DesktopCompanion::triggerPetEffect(sf::Vector2f clickPos) {
     m_squishTimer = 0.25f;
 
     static const sf::Color PETAL_PALETTE[] = {
-        sf::Color(255, 183, 197), 
-        sf::Color(255, 209, 220), 
-        sf::Color(225, 200, 255), 
-        sf::Color(255, 255, 235), 
-        sf::Color(255, 218, 185)  
+        sf::Color(255, 183, 197),
+        sf::Color(255, 209, 220),
+        sf::Color(225, 200, 255),
+        sf::Color(255, 255, 235),
+        sf::Color(255, 218, 185)
     };
 
-    std::uniform_int_distribution<size_t> colorDist(0, 4);
+    std::uniform_int_distribution<size_t> colorDist(0, std::size(PETAL_PALETTE) - 1);
     std::uniform_real_distribution<float> rotDist(0.0f, 360.0f);
     std::uniform_real_distribution<float> scaleDist(0.85f, 1.25f);
 
@@ -534,9 +572,7 @@ void DesktopCompanion::triggerPetEffect(sf::Vector2f clickPos) {
  */
 void DesktopCompanion::toggleMusic() {
     if (!m_hasAudio && !m_playlist.empty()) {
-        std::uniform_int_distribution<size_t> dist(0, m_playlist.size() - 1);
-        size_t randomIndex = dist(m_rng);
-        loadTrack(randomIndex, true);
+        loadTrack(randomTrackIndex(), true);
         return;
     }
 
@@ -575,14 +611,13 @@ void DesktopCompanion::nextTrack() {
     if (m_playlist.empty()) return;
 
     bool shouldPlay = (m_music.getStatus() == sf::Music::Status::Playing) || m_wasPlaying;
-    
+
     m_history.push_back(m_currentTrackIndex);
 
     size_t nextIndex = m_currentTrackIndex;
     if (m_playlist.size() > 1) {
-        std::uniform_int_distribution<size_t> dist(0, m_playlist.size() - 1);
         do {
-            nextIndex = dist(m_rng);
+            nextIndex = randomTrackIndex();
         } while (nextIndex == m_currentTrackIndex);
     }
 
@@ -598,15 +633,17 @@ void DesktopCompanion::nextTrack() {
  * @param dt Delta time in seconds since last frame.
  */
 void DesktopCompanion::updateAnimation(float dt) {
-    updateCatbusSignText(dt);
+    applyPendingWeather();
+    updatePomodoro(dt);
+    updateCatbusSignText();
 
     // Swap sprite texture if rain state changes dynamically
-    bool currentRainState = m_isRaining.load();
-    if (currentRainState != m_showingRainState) {
-        m_showingRainState = currentRainState;
-        
+    if (m_isRaining != m_showingRainState) {
+        m_showingRainState = m_isRaining;
+
         if (m_sprite) {
-            m_sprite->setTexture(m_showingRainState ? m_rainTexture : m_idleTexture);
+            const bool useRain = m_showingRainState && m_hasRainTexture;
+            m_sprite->setTexture(useRain ? m_rainTexture : m_idleTexture);
             updateTextureFrame(m_currentFrame);
         }
     }
@@ -623,11 +660,18 @@ void DesktopCompanion::updateAnimation(float dt) {
         nextTrack();
     }
 
+    // Query the audio device once per frame; reused by update and render
+    m_isPlaying = m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing;
+
+    const float windowWidth  = static_cast<float>(m_window.getSize().x);
+    const float windowHeight = static_cast<float>(m_window.getSize().y);
+    const float centerX      = windowWidth / 2.0f;
+
     // -------------------------------------------------------------------------
     // Raindrop Physics & Collision Detection
     // -------------------------------------------------------------------------
     if (m_isRaining) {
-        std::uniform_real_distribution<float> posXDist(-20.0f, static_cast<float>(m_window.getSize().x) + 40.0f);
+        std::uniform_real_distribution<float> posXDist(-20.0f, windowWidth + 40.0f);
         std::uniform_real_distribution<float> lenDist(10.0f, 18.0f);
         std::uniform_real_distribution<float> speedDist(380.0f, 550.0f);
 
@@ -636,137 +680,80 @@ void DesktopCompanion::updateAnimation(float dt) {
             drop.position = { posXDist(m_rng), -20.0f };
             drop.length   = lenDist(m_rng);
             drop.speed    = speedDist(m_rng);
-            drop.alpha    = 220.0f;
             m_raindrops.push_back(drop);
         }
     }
 
-    float centerX      = static_cast<float>(m_window.getSize().x) / 2.0f;
-    float windowHeight = static_cast<float>(m_window.getSize().y);
-
-    for (auto it = m_raindrops.begin(); it != m_raindrops.end(); ) {
-        it->position.y += it->speed * dt;
-        it->position.x -= it->speed * 0.12f * dt; // Slight wind slant
-
-        bool collided = false;
+    eraseIf(m_raindrops, [&](RainDrop& drop) {
+        drop.position.y += drop.speed * dt;
+        drop.position.x -= drop.speed * 0.12f * dt; // Slight wind slant
 
         // Collision checking against leaf umbrella curve (Rain mode)
         if (m_showingRainState) {
-            float leafWidthRadius = 58.0f;
-            float distFromCenter  = it->position.x - (centerX + 5.0f);
+            constexpr float leafWidthRadius = 58.0f;
+            float distFromCenter = drop.position.x - (centerX + 5.0f);
 
             if (std::abs(distFromCenter) <= leafWidthRadius) {
-                float curveOffset = (distFromCenter / leafWidthRadius) * (distFromCenter / leafWidthRadius) * 14.0f;
-                float leafSurfaceY = Config::TOP_PADDING + 22.0f + curveOffset;
+                float normalized   = distFromCenter / leafWidthRadius;
+                float leafSurfaceY = Config::TOP_PADDING + 22.0f + normalized * normalized * 14.0f;
 
-                if (it->position.y >= leafSurfaceY) {
-                    spawnRainSplash(it->position, distFromCenter * 0.8f);
-                    collided = true;
+                if (drop.position.y >= leafSurfaceY) {
+                    spawnRainSplash(drop.position, distFromCenter * 0.8f);
+                    return true;
                 }
             }
-        } 
+        }
         // Collision checking against head curve (Idle mode)
         else {
-            float headWidthRadius = 38.0f;
-            float distFromCenter  = it->position.x - centerX;
+            constexpr float headWidthRadius = 38.0f;
+            float distFromCenter = drop.position.x - centerX;
 
-            if (std::abs(distFromCenter) <= headWidthRadius) {
-                float headSurfaceY = Config::TOP_PADDING + 42.0f;
-                if (it->position.y >= headSurfaceY) {
-                    spawnRainSplash(it->position, distFromCenter * 0.5f);
-                    collided = true;
-                }
+            if (std::abs(distFromCenter) <= headWidthRadius &&
+                drop.position.y >= Config::TOP_PADDING + 42.0f) {
+                spawnRainSplash(drop.position, distFromCenter * 0.5f);
+                return true;
             }
         }
 
         // Floor collision fallback
-        if (!collided && it->position.y >= windowHeight - 6.0f) {
-            spawnRainSplash(it->position, 0.0f);
-            collided = true;
+        if (drop.position.y >= windowHeight - 6.0f) {
+            spawnRainSplash(drop.position, 0.0f);
+            return true;
         }
-
-        if (collided) {
-            it = m_raindrops.erase(it);
-        } else {
-            ++it;
-        }
-    }
+        return false;
+    });
 
     // Splash particle dynamics
-    for (auto it = m_splashes.begin(); it != m_splashes.end(); ) {
-        it->position += it->velocity * dt;
-        it->velocity.y += 380.0f * dt; // Gravity
-        it->lifetime -= dt;
-
-        if (it->lifetime <= 0.0f) {
-            it = m_splashes.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    eraseIf(m_splashes, [dt](RainSplash& splash) {
+        splash.position   += splash.velocity * dt;
+        splash.velocity.y += 380.0f * dt; // Gravity
+        splash.lifetime   -= dt;
+        return splash.lifetime <= 0.0f;
+    });
 
     // -------------------------------------------------------------------------
-    // Audio Spectrum RMS Analysis & Beat Detection (Soot Sprite Spawning)
+    // Audio RMS Beat Detection (Soot Sprite Spawning)
     // -------------------------------------------------------------------------
-    if (m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
-        bool isBeatDetected = false;
+    if (m_isPlaying) {
+        const float rms = m_audioRms.load(std::memory_order_relaxed);
+        m_audioEnergy = m_audioEnergy * 0.7f + rms * 0.3f; // Smooth energy transition
 
-        if (m_analysisLoaded) {
-            float sampleRate          = static_cast<float>(m_analysisBuffer.getSampleRate());
-            unsigned int channelCount = m_analysisBuffer.getChannelCount();
-            std::size_t totalSamples  = m_analysisBuffer.getSampleCount();
-            const std::int16_t* samples = m_analysisBuffer.getSamples();
+        m_beatCooldown -= dt;
+        if (rms > 0.04f && rms > m_audioEnergy * 1.1f && m_beatCooldown <= 0.0f) {
+            m_beatCooldown = 0.28f;
 
-            float currentSec          = m_music.getPlayingOffset().asSeconds();
-            std::size_t sampleIndex   = static_cast<std::size_t>(currentSec * sampleRate) * channelCount;
-
-            constexpr std::size_t windowSize = 1024;
-            double sumSquare                 = 0.0;
-            std::size_t count                = 0;
-
-            for (std::size_t i = sampleIndex; i < sampleIndex + windowSize && i < totalSamples; ++i) {
-                double sampleNorm = samples[i] / 32768.0;
-                sumSquare += sampleNorm * sampleNorm;
-                count++;
-            }
-
-            float rms = (count > 0) ? std::sqrt(static_cast<float>(sumSquare / count)) : 0.0f;
-            m_audioEnergy = m_audioEnergy * 0.7f + rms * 0.3f; // Smooth energy transition
-
-            m_beatCooldown -= dt;
-            if (rms > 0.04f && rms > m_audioEnergy * 1.1f && m_beatCooldown <= 0.0f) {
-                isBeatDetected = true;
-                m_beatCooldown = 0.28f;
-            }
-        } 
-        // Fallback synthetic rhythm pulsing if sound buffer loading is unsupported
-        else {
-            m_rhythmTimer += dt;
-            m_audioEnergy = 0.15f + 0.12f * std::sin(m_rhythmTimer * 12.566f);
-
-            m_beatCooldown -= dt;
-            if (m_beatCooldown <= 0.0f) {
-                isBeatDetected = true;
-                m_beatCooldown = 0.45f; 
-            }
-        }
-
-        // Spawn Soot Sprites on beat detection
-        if (isBeatDetected) {
             static const sf::Color STAR_PALETTE[] = {
-                sf::Color(255, 255, 255), 
-                sf::Color(255, 170, 200), 
-                sf::Color(160, 245, 180), 
-                sf::Color(255, 235, 120)  
+                sf::Color(255, 255, 255),
+                sf::Color(255, 170, 200),
+                sf::Color(160, 245, 180),
+                sf::Color(255, 235, 120)
             };
 
             std::uniform_int_distribution<int> countDist(1, 3);
             std::uniform_real_distribution<float> vxDist(-60.0f, 60.0f);
             std::uniform_real_distribution<float> vyDist(-110.0f, -45.0f);
             std::uniform_real_distribution<float> sizeDist(7.0f, 12.0f);
-            std::uniform_int_distribution<size_t> colorDist(0, 3);
-
-            float windowWidth  = static_cast<float>(m_window.getSize().x);
+            std::uniform_int_distribution<size_t> colorDist(0, std::size(STAR_PALETTE) - 1);
             std::uniform_real_distribution<float> posXDist(15.0f, windowWidth - 15.0f);
 
             int toSpawn = countDist(m_rng);
@@ -775,7 +762,6 @@ void DesktopCompanion::updateAnimation(float dt) {
                 soot.position    = { posXDist(m_rng), windowHeight - 10.0f };
                 soot.velocity    = { vxDist(m_rng), vyDist(m_rng) };
                 soot.size        = sizeDist(m_rng);
-                soot.alpha       = 255.0f;
                 soot.lifetime    = 1.8f;
                 soot.maxLifetime = 1.8f;
                 soot.wigglePhase = vxDist(m_rng);
@@ -788,34 +774,27 @@ void DesktopCompanion::updateAnimation(float dt) {
     }
 
     // Soot sprite particle physics & oscillation
-    for (auto it = m_sootSprites.begin(); it != m_sootSprites.end(); ) {
-        it->position += it->velocity * dt;
-        it->velocity.y += 35.0f * dt; // Slow upward float
-        it->velocity.x += std::sin(it->wigglePhase * 4.0f) * 20.0f * dt;
-        it->wigglePhase += dt * 5.0f;
-
-        it->lifetime -= dt;
-
-        if (it->lifetime <= 0.0f) {
-            it = m_sootSprites.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    eraseIf(m_sootSprites, [dt](SootSprite& soot) {
+        soot.position    += soot.velocity * dt;
+        soot.velocity.y  += 35.0f * dt; // Slow upward float
+        soot.velocity.x  += std::sin(soot.wigglePhase * 4.0f) * 20.0f * dt;
+        soot.wigglePhase += dt * 5.0f;
+        soot.lifetime    -= dt;
+        return soot.lifetime <= 0.0f;
+    });
 
     // -------------------------------------------------------------------------
     // Marquee Scrolling & UI Hover Fading
     // -------------------------------------------------------------------------
-    if (m_hasFont && m_trackText && m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
+    if (m_trackText && m_isPlaying) {
         m_textXPos -= Config::SCROLL_SPEED * dt;
         float textWidth = m_trackText->getLocalBounds().size.x;
-        float windowWidth = static_cast<float>(m_window.getSize().x);
         if (m_textXPos < -textWidth) {
             m_textXPos = windowWidth;
         }
         m_trackText->setPosition({std::round(m_textXPos), 14.0f});
     } else {
-        m_textXPos = static_cast<float>(m_window.getSize().x);
+        m_textXPos = windowWidth;
     }
 
     if (m_hoverTimer > 0.0f) {
@@ -823,10 +802,9 @@ void DesktopCompanion::updateAnimation(float dt) {
         m_isHovered = true;
     } else {
         sf::Vector2i mousePos = sf::Mouse::getPosition(m_window);
-        sf::Vector2u winSize  = m_window.getSize();
-        if (mousePos.x < 0 || mousePos.y < 0 || 
-            mousePos.x >= static_cast<int>(winSize.x) || 
-            mousePos.y >= static_cast<int>(winSize.y)) {
+        if (mousePos.x < 0 || mousePos.y < 0 ||
+            mousePos.x >= static_cast<int>(windowWidth) ||
+            mousePos.y >= static_cast<int>(windowHeight)) {
             m_isHovered = false;
         }
     }
@@ -837,13 +815,13 @@ void DesktopCompanion::updateAnimation(float dt) {
     if (m_sprite) {
         if (m_squishTimer > 0.0f) {
             m_squishTimer -= dt;
-            float progress = m_squishTimer / 0.25f;
-            
-            float squishY = Config::SCALE_FACTOR * (1.0f - 0.18f * std::sin(progress * 3.14159f));
-            float squishX = Config::SCALE_FACTOR * (1.0f + 0.15f * std::sin(progress * 3.14159f));
+            float wave = std::sin((m_squishTimer / 0.25f) * PI);
+
+            float squishY = Config::SCALE_FACTOR * (1.0f - 0.18f * wave);
+            float squishX = Config::SCALE_FACTOR * (1.0f + 0.15f * wave);
 
             m_sprite->setScale({squishX, squishY});
-        } else if (m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
+        } else if (m_isPlaying) {
             float bopScaleY = Config::SCALE_FACTOR * (1.0f - 0.12f * m_audioEnergy);
             float bopScaleX = Config::SCALE_FACTOR * (1.0f + 0.08f * m_audioEnergy);
             m_sprite->setScale({bopScaleX, bopScaleY});
@@ -853,26 +831,19 @@ void DesktopCompanion::updateAnimation(float dt) {
     }
 
     // Flower particle lifecycle & blooming
-    for (auto it = m_flowers.begin(); it != m_flowers.end(); ) {
-        it->lifetime -= dt;
-        float progress = 1.0f - (it->lifetime / it->maxLifetime);
+    eraseIf(m_flowers, [dt](FlowerParticle& flower) {
+        flower.lifetime -= dt;
+        float progress = 1.0f - (flower.lifetime / flower.maxLifetime);
 
-        float bloomCurve = std::sin(progress * 3.14159f);
-        it->scale = it->maxScale * bloomCurve;
-
-        it->position.y -= 28.0f * dt;
-        it->rotation   += 35.0f * dt;
+        flower.scale       = flower.maxScale * std::sin(progress * PI);
+        flower.position.y -= 28.0f * dt;
+        flower.rotation   += 35.0f * dt;
 
         if (progress > 0.4f) {
-            it->alpha = 255.0f * (1.0f - (progress - 0.4f) / 0.6f);
+            flower.alpha = 255.0f * (1.0f - (progress - 0.4f) / 0.6f);
         }
-
-        if (it->lifetime <= 0.0f) {
-            it = m_flowers.erase(it);
-        } else {
-            ++it;
-        }
-    }
+        return flower.lifetime <= 0.0f;
+    });
 }
 
 // =============================================================================
@@ -884,21 +855,18 @@ void DesktopCompanion::updateAnimation(float dt) {
  * @param frameIndex Sequential frame index.
  */
 void DesktopCompanion::updateTextureFrame(int frameIndex) {
+    if (!m_sprite) return;
+
     const int col = frameIndex % Config::GRID_COLS;
     const int row = frameIndex / Config::GRID_COLS;
 
-    const int frameX = col * m_frameWidth;
-    const int frameY = row * m_frameHeight;
+    m_sprite->setTextureRect(sf::IntRect({col * m_frameWidth, row * m_frameHeight}, {m_frameWidth, m_frameHeight}));
 
-    if (m_sprite) {
-        m_sprite->setTextureRect(sf::IntRect({frameX, frameY}, {m_frameWidth, m_frameHeight}));
+    const float windowWidth  = static_cast<float>(m_window.getSize().x);
+    const float windowHeight = static_cast<float>(m_window.getSize().y);
 
-        const float windowWidth  = static_cast<float>(m_window.getSize().x);
-        const float windowHeight = static_cast<float>(m_window.getSize().y);
-
-        float yOffset = (row == 1) ? Config::BOTTOM_ROW_Y_OFFSET : 0.0f;
-        m_sprite->setPosition({windowWidth / 2.0f, windowHeight + yOffset});
-    }
+    float yOffset = (row == 1) ? Config::BOTTOM_ROW_Y_OFFSET : 0.0f;
+    m_sprite->setPosition({windowWidth / 2.0f, windowHeight + yOffset});
 }
 
 /**
@@ -910,26 +878,16 @@ void DesktopCompanion::drawSootSprite(const SootSprite& soot) {
 
     // Initial phase: render black fuzzy body with animated pupils
     if (lifeProgress < 0.4f) {
-        sf::Color bodyColor(20, 20, 20, 255);
-        sf::Color eyeWhite(255, 255, 255, 255);
-        sf::Color eyePupil(0, 0, 0, 255);
+        const sf::Color bodyColor(20, 20, 20);
 
-        sf::CircleShape body(soot.size);
-        body.setOrigin({soot.size, soot.size});
-        body.setPosition(soot.position);
-        body.setFillColor(bodyColor);
-        m_window.draw(body);
+        drawCircle(soot.position, soot.size, bodyColor);
 
         // Render spikes around outer body edge
         constexpr int SPIKES = 8;
         for (int i = 0; i < SPIKES; ++i) {
-            float angle = (i * 2.0f * 3.14159f / SPIKES) + soot.wigglePhase;
+            float angle = (i * 2.0f * PI / SPIKES) + soot.wigglePhase;
             sf::Vector2f spikePos = soot.position + sf::Vector2f(std::cos(angle), std::sin(angle)) * (soot.size * 0.75f);
-            sf::CircleShape spike(soot.size * 0.4f);
-            spike.setOrigin({soot.size * 0.4f, soot.size * 0.4f});
-            spike.setPosition(spikePos);
-            spike.setFillColor(bodyColor);
-            m_window.draw(spike);
+            drawCircle(spikePos, soot.size * 0.4f, bodyColor);
         }
 
         // Render white eye background circles
@@ -938,61 +896,42 @@ void DesktopCompanion::drawSootSprite(const SootSprite& soot) {
         sf::Vector2f leftEyePos  = soot.position + sf::Vector2f(-soot.size * 0.35f, -soot.size * 0.2f);
         sf::Vector2f rightEyePos = soot.position + sf::Vector2f(soot.size * 0.35f, -soot.size * 0.2f);
 
-        sf::CircleShape leftEye(eyeRadius);
-        leftEye.setOrigin({eyeRadius, eyeRadius});
-        leftEye.setPosition(leftEyePos);
-        leftEye.setFillColor(eyeWhite);
-        m_window.draw(leftEye);
-
-        sf::CircleShape rightEye(eyeRadius);
-        rightEye.setOrigin({eyeRadius, eyeRadius});
-        rightEye.setPosition(rightEyePos);
-        rightEye.setFillColor(eyeWhite);
-        m_window.draw(rightEye);
+        drawCircle(leftEyePos, eyeRadius, sf::Color::White);
+        drawCircle(rightEyePos, eyeRadius, sf::Color::White);
 
         // Offset pupils in velocity direction
-        sf::Vector2f pupilDir = (soot.velocity.x != 0.0f || soot.velocity.y != 0.0f) ? 
-            soot.velocity / std::sqrt(soot.velocity.x * soot.velocity.x + soot.velocity.y * soot.velocity.y) * (eyeRadius * 0.3f) : sf::Vector2f(0.0f, 0.0f);
+        sf::Vector2f pupilDir;
+        if (soot.velocity != sf::Vector2f()) {
+            pupilDir = soot.velocity.normalized() * (eyeRadius * 0.3f);
+        }
 
-        sf::CircleShape leftPupil(pupilRadius);
-        leftPupil.setOrigin({pupilRadius, pupilRadius});
-        leftPupil.setPosition(leftEyePos + pupilDir);
-        leftPupil.setFillColor(eyePupil);
-        m_window.draw(leftPupil);
-
-        sf::CircleShape rightPupil(pupilRadius);
-        rightPupil.setOrigin({pupilRadius, pupilRadius});
-        rightPupil.setPosition(rightEyePos + pupilDir);
-        rightPupil.setFillColor(eyePupil);
-        m_window.draw(rightPupil);
-    } 
-    // Later phase: transform into a spinning Konpeitō candy star using sf::ConvexShape
+        drawCircle(leftEyePos + pupilDir, pupilRadius, sf::Color::Black);
+        drawCircle(rightEyePos + pupilDir, pupilRadius, sf::Color::Black);
+    }
+    // Later phase: transform into a spinning Konpeitō candy star
     else {
         float starScaleProgress = (lifeProgress - 0.4f) / 0.6f;
         float starSize = soot.size * (1.2f * (1.0f - starScaleProgress));
         if (starSize <= 0.5f) return;
 
-        sf::Color starCol = soot.starColor;
-        starCol.a = 255;
-
-        constexpr std::size_t STAR_POINTS = 12;
-        sf::ConvexShape star(STAR_POINTS);
-
         float outerRadius = starSize * 1.15f;
         float innerRadius = starSize * 0.78f;
 
-        for (std::size_t i = 0; i < STAR_POINTS; ++i) {
-            float angle = i * 3.14159265f / 6.0f - 1.5707963f;
+        const std::size_t pointCount = m_starShape.getPointCount();
+        for (std::size_t i = 0; i < pointCount; ++i) {
+            float angle = i * PI / 6.0f - PI / 2.0f;
             float r     = (i % 2 == 0) ? outerRadius : innerRadius;
-            star.setPoint(i, {std::cos(angle) * r, std::sin(angle) * r});
+            m_starShape.setPoint(i, {std::cos(angle) * r, std::sin(angle) * r});
         }
 
-        star.setOrigin({0.0f, 0.0f});
-        star.setPosition(soot.position);
-        star.setFillColor(starCol);
-        star.setRotation(sf::degrees(soot.wigglePhase * 40.0f));
+        sf::Color starCol = soot.starColor;
+        starCol.a = 255;
 
-        m_window.draw(star);
+        m_starShape.setPosition(soot.position);
+        m_starShape.setFillColor(starCol);
+        m_starShape.setRotation(sf::degrees(soot.wigglePhase * 40.0f));
+
+        m_window.draw(m_starShape);
     }
 }
 
@@ -1002,34 +941,38 @@ void DesktopCompanion::drawSootSprite(const SootSprite& soot) {
 
 /**
  *  Handles SFML 3 std::optional event loop and Win32 borderless drag messages.
- * @param dt Delta time in seconds since last frame.
  */
-void DesktopCompanion::processEvents(float dt) {
+void DesktopCompanion::processEvents() {
     // -------------------------------------------------------------------------
     // Catbus Clock Window Event Loop
     // -------------------------------------------------------------------------
     if (m_clockWindow.isOpen()) {
         while (const auto event = m_clockWindow.pollEvent()) {
+            if (event->is<sf::Event::Closed>()) {
+                m_clockWindow.close();
+                break;
+            }
+
             if (const auto* mousePressed = event->getIf<sf::Event::MouseButtonPressed>()) {
                 if (mousePressed->button == sf::Mouse::Button::Left) {
-                    sf::Vector2f clickPos(static_cast<float>(mousePressed->position.x), 
+                    sf::Vector2f clickPos(static_cast<float>(mousePressed->position.x),
                                           static_cast<float>(mousePressed->position.y));
 
                     float winWidth  = static_cast<float>(m_clockWindow.getSize().x);
                     float winHeight = static_cast<float>(m_clockWindow.getSize().y);
 
-                    sf::FloatRect boardBounds({winWidth * 0.18f, winHeight * 0.10f}, 
+                    sf::FloatRect boardBounds({winWidth * 0.18f, winHeight * 0.10f},
                                               {winWidth * 0.64f, winHeight * 0.35f});
 
                     // Cycle Pomodoro state on sign board click
                     if (boardBounds.contains(clickPos)) {
                         if (m_pomodoroMode == PomodoroMode::Clock) {
                             m_pomodoroMode = PomodoroMode::Focus;
-                            m_pomodoroTimeRemaining = 25.0f * 60.0f;
+                            m_pomodoroTimeRemaining = Config::FOCUS_DURATION_SEC;
                             m_pomodoroRunning = true;
                         } else if (m_pomodoroMode == PomodoroMode::Focus) {
                             m_pomodoroMode = PomodoroMode::Break;
-                            m_pomodoroTimeRemaining = 5.0f * 60.0f;
+                            m_pomodoroTimeRemaining = Config::BREAK_DURATION_SEC;
                             m_pomodoroRunning = true;
                         } else {
                             m_pomodoroMode = PomodoroMode::Clock;
@@ -1050,61 +993,68 @@ void DesktopCompanion::processEvents(float dt) {
     // Main Totoro Companion Window Event Loop
     // -------------------------------------------------------------------------
     while (const auto event = m_window.pollEvent()) {
+        if (event->is<sf::Event::Closed>()) {
+            m_window.close();
+            if (m_clockWindow.isOpen()) m_clockWindow.close();
+            return;
+        }
+
         // SFML 3 modern typed key event checking using getIf<T>()
         if (const auto* keyPressed = event->getIf<sf::Event::KeyPressed>()) {
-            if (keyPressed->scancode == sf::Keyboard::Scan::Escape) {
-                m_window.close();
-                if (m_clockWindow.isOpen()) m_clockWindow.close();
-            }
-            // Debug key 'R': toggle manual rain simulation
-            if (keyPressed->scancode == sf::Keyboard::Scan::R) {
-                m_isRaining = !m_isRaining;
-                m_weatherCondition = m_isRaining.load() ? "Rain" : "Sunny";
-                updateMarqueeText();
-                std::cout << "[Debug] Rain toggled: " << (m_isRaining ? "ON" : "OFF") << std::endl;
-            }
-            // Debug key 'T': decrement temperature readout
-            if (keyPressed->scancode == sf::Keyboard::Scan::T) {
-                m_currentTemp = m_currentTemp.load() - 10.0f;
-                updateMarqueeText();
-                std::cout << "[Debug] Temp set to: " << m_currentTemp.load() << "F" << std::endl;
-            }
-            // Debug key 'Y': increment temperature readout
-            if (keyPressed->scancode == sf::Keyboard::Scan::Y) {
-                m_currentTemp = m_currentTemp.load() + 10.0f;
-                updateMarqueeText();
-                std::cout << "[Debug] Temp set to: " << m_currentTemp.load() << "F" << std::endl;
+            switch (keyPressed->scancode) {
+                case sf::Keyboard::Scan::Escape:
+                    m_window.close();
+                    if (m_clockWindow.isOpen()) m_clockWindow.close();
+                    return;
+
+                // Debug key 'R': toggle manual rain simulation
+                case sf::Keyboard::Scan::R:
+                    m_isRaining = !m_isRaining;
+                    m_weatherCondition = m_isRaining ? "Rain" : "Sunny";
+                    updateMarqueeText();
+                    std::cout << "[Debug] Rain toggled: " << (m_isRaining ? "ON" : "OFF") << std::endl;
+                    break;
+
+                // Debug keys 'T' / 'Y': decrement / increment temperature readout
+                case sf::Keyboard::Scan::T:
+                case sf::Keyboard::Scan::Y:
+                    m_currentTemp += (keyPressed->scancode == sf::Keyboard::Scan::Y) ? 10.0f : -10.0f;
+                    updateMarqueeText();
+                    std::cout << "[Debug] Temp set to: " << m_currentTemp << "F" << std::endl;
+                    break;
+
+                default:
+                    break;
             }
         }
 
         // Mouse hover tracking
-        if (event->getIf<sf::Event::MouseEntered>()) {
+        if (event->is<sf::Event::MouseEntered>()) {
             m_isHovered  = true;
-            m_hoverTimer = 0.5f; 
+            m_hoverTimer = 0.5f;
         }
-        if (event->getIf<sf::Event::MouseLeft>()) {
-            m_hoverTimer = 0.2f; 
+        if (event->is<sf::Event::MouseLeft>()) {
+            m_hoverTimer = 0.2f;
         }
-        
+
         // Mouse click routing (UI buttons vs pet interaction vs Win32 drag)
         if (const auto* mousePressed = event->getIf<sf::Event::MouseButtonPressed>()) {
             if (mousePressed->button == sf::Mouse::Button::Left) {
-                sf::Vector2f clickPos(static_cast<float>(mousePressed->position.x), 
+                sf::Vector2f clickPos(static_cast<float>(mousePressed->position.x),
                                       static_cast<float>(mousePressed->position.y));
 
                 m_hoverTimer = 0.5f;
 
                 if (m_playBg.getGlobalBounds().contains(clickPos)) {
                     toggleMusic();
-                } 
+                }
                 else if (m_prevBg.getGlobalBounds().contains(clickPos)) {
                     previousTrack();
                 }
                 else if (m_nextBg.getGlobalBounds().contains(clickPos)) {
                     nextTrack();
                 }
-                else if (m_hasFont && m_trackText && m_hasAudio && 
-                         m_music.getStatus() == sf::Music::Status::Playing && 
+                else if (m_trackText && m_isPlaying &&
                          m_trackText->getGlobalBounds().contains(clickPos)) {
                     // Ignore clicks directly on scrolling text body
                 }
@@ -1129,15 +1079,17 @@ void DesktopCompanion::processEvents(float dt) {
  *  Renders all visual components across both SFML windows.
  */
 void DesktopCompanion::render() {
+    if (!m_window.isOpen()) return;
+
     // -------------------------------------------------------------------------
     // 1. Render Catbus Window
     // -------------------------------------------------------------------------
     if (m_clockWindow.isOpen()) {
         m_clockWindow.clear(Config::CHROMA_KEY);
-        if (m_catbusSprite && m_hasCatbusTexture) {
+        if (m_catbusSprite) {
             m_clockWindow.draw(*m_catbusSprite);
         }
-        if (m_hasFont && m_catbusClockText) {
+        if (m_catbusClockText) {
             m_clockWindow.draw(*m_catbusClockText);
         }
         m_clockWindow.display();
@@ -1153,22 +1105,34 @@ void DesktopCompanion::render() {
         m_window.draw(*m_sprite);
     }
 
-    // Draw active raindrops
-    for (const auto& drop : m_raindrops) {
-        sf::RectangleShape line({1.5f, drop.length});
-        line.setPosition(drop.position);
-        line.setFillColor(sf::Color(180, 210, 255, 255));
-        line.setRotation(sf::degrees(7.0f));
-        m_window.draw(line);
+    // Draw all raindrops in a single batched draw call (1.5px streaks tilted 7°)
+    if (!m_raindrops.empty()) {
+        const sf::Color rainColor(180, 210, 255);
+        const float cosA = std::cos(7.0f * PI / 180.0f);
+        const float sinA = std::sin(7.0f * PI / 180.0f);
+        constexpr float thickness = 1.5f;
+
+        m_rainVertices.resize(m_raindrops.size() * 6);
+        std::size_t v = 0;
+        for (const auto& drop : m_raindrops) {
+            const sf::Vector2f p = drop.position;
+            const sf::Vector2f across{thickness * cosA, thickness * sinA};
+            const sf::Vector2f down{-drop.length * sinA, drop.length * cosA};
+
+            const sf::Vector2f corners[6] = { p, p + across, p + across + down,
+                                              p, p + across + down, p + down };
+            for (const auto& corner : corners) {
+                m_rainVertices[v].position = corner;
+                m_rainVertices[v].color    = rainColor;
+                ++v;
+            }
+        }
+        m_window.draw(m_rainVertices);
     }
 
     // Draw rain splash droplets
     for (const auto& splash : m_splashes) {
-        sf::CircleShape dot(splash.size);
-        dot.setOrigin({splash.size, splash.size});
-        dot.setPosition(splash.position);
-        dot.setFillColor(sf::Color(220, 240, 255, 255));
-        m_window.draw(dot);
+        drawCircle(splash.position, splash.size, sf::Color(220, 240, 255));
     }
 
     // Draw audio-reactive Soot Sprites / Konpeitō stars
@@ -1177,7 +1141,7 @@ void DesktopCompanion::render() {
     }
 
     // Draw marquee music/weather ticker text
-    if (m_hasFont && m_trackText && m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
+    if (m_trackText && m_isPlaying) {
         m_window.draw(*m_trackText);
     }
 
@@ -1193,7 +1157,7 @@ void DesktopCompanion::render() {
         m_window.draw(m_prevBar);
 
         m_window.draw(m_playBg);
-        if (m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing) {
+        if (m_isPlaying) {
             m_window.draw(m_pauseBar1);
             m_window.draw(m_pauseBar2);
         } else {
