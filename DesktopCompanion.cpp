@@ -135,14 +135,13 @@ bool DesktopCompanion::initialize() {
     // Only the main window is throttled; limiting both would sleep twice per loop
     m_window.setFramerateLimit(Config::TARGET_FPS);
 
+    // Desktop work area (screen minus taskbar); falls back to the full primary screen
+    RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0);
+
     // Position window at bottom-right corner of desktop work area (above taskbar)
-    int mainX = 0, mainY = 0;
-    RECT workArea;
-    if (SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0)) {
-        mainX = workArea.right - static_cast<int>(windowWidth);
-        mainY = workArea.bottom - static_cast<int>(windowHeight);
-        m_window.setPosition({mainX, mainY});
-    }
+    m_window.setPosition({workArea.right - static_cast<int>(windowWidth),
+                          workArea.bottom - static_cast<int>(windowHeight)});
 
     // Apply Win32 WS_EX_LAYERED style to make green background transparent
     applyWin32TransparentStyle(m_window.getNativeHandle(), Config::CHROMA_KEY);
@@ -175,9 +174,9 @@ bool DesktopCompanion::initialize() {
                                             static_cast<unsigned int>(clockHeight)}),
                              "Catbus Clock", sf::Style::None);
 
-        // Position Catbus directly above Totoro's main window
-        m_clockWindow.setPosition({mainX + static_cast<int>((windowWidth - Config::CATBUS_STANDALONE_WIDTH) / 2.0f),
-                                   mainY - static_cast<int>(clockHeight) - 10});
+        // Position Catbus at the top-right corner of the desktop work area
+        m_clockWindow.setPosition({workArea.right - static_cast<int>(Config::CATBUS_STANDALONE_WIDTH),
+                                   workArea.top});
 
         applyWin32TransparentStyle(m_clockWindow.getNativeHandle(), Config::CHROMA_KEY);
 
