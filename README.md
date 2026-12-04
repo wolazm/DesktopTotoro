@@ -132,7 +132,14 @@ Two tasks are provided (run via **Terminal → Run Task**):
   * **Mode 1**: Real-time Digital Clock (`hh:mm AM/PM`)
   * **Mode 2**: Focus Timer (`FOCUS 25:00`)
   * **Mode 3**: Break Timer (`REST 05:00`)
-* **Keyboard Hotkeys**:
+* **Global Media Hotkeys** (work from any app, no need to focus Totoro):
+  * **`Ctrl+Alt+P`**: Play / Pause.
+  * **`Ctrl+Alt+N`**: Next track.
+  * **`Ctrl+Alt+B`**: Previous track ("back").
+  * Change the letters via `HOTKEY_PLAY_PAUSE`, `HOTKEY_NEXT`, `HOTKEY_PREVIOUS` in `Config.hpp`. If another app already owns a combo, a warning is printed and that hotkey is skipped.
+* **Keyboard Hotkeys** (when Totoro's window is focused):
+  * **`Space`**: Play / Pause.
+  * **`→` / `←`**: Next / Previous track.
   * **`R`**: Toggle manual rain state on/off.
   * **`T`**: Manual weather debug: Decrement temperature by `-10°F`.
   * **`Y`**: Manual weather debug: Increment temperature by `+10°F`.

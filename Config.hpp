@@ -33,6 +33,12 @@ namespace Config {
     constexpr float BOTTOM_ROW_Y_OFFSET       = 16.0f;
     constexpr float CATBUS_STANDALONE_WIDTH   = 260.0f;
 
+    // Global Media Hotkeys (Ctrl+Alt+<key>, work even when Totoro isn't focused).
+    // Use uppercase letters or digits; they double as Win32 virtual-key codes.
+    constexpr unsigned int HOTKEY_PLAY_PAUSE  = 'P';
+    constexpr unsigned int HOTKEY_NEXT        = 'N';
+    constexpr unsigned int HOTKEY_PREVIOUS    = 'B';
+
     // Pomodoro Durations
     constexpr float FOCUS_DURATION_SEC        = 25.0f * 60.0f;
     constexpr float BREAK_DURATION_SEC        = 5.0f * 60.0f;

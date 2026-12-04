@@ -58,9 +58,10 @@ private:
     void previousTrack();
     void nextTrack();
 
-    // Event & Network Threads
+    // Event & Background Threads
     void processEvents();
     void startWeatherWorker();
+    void startHotkeyWorker();
     void render();
 
     // SFML Windows
@@ -114,6 +115,11 @@ private:
     std::condition_variable        m_weatherCv;
     std::optional<WeatherReport>   m_pendingWeather;   // Guarded by m_weatherMutex
     bool                           m_stopWeatherThread = false; // Guarded by m_weatherMutex
+
+    // Global Hotkey Thread (owns the RegisterHotKey message loop)
+    std::thread                    m_hotkeyThread;
+    std::atomic<unsigned long>     m_hotkeyThreadId{0};
+    std::atomic<unsigned int>      m_pendingHotkeys{0}; // Bitmask of hotkey ids pressed since last frame
 
     sf::Clock                  m_animClock;
     sf::Music                  m_music;

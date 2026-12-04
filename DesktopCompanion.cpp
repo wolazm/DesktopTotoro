@@ -23,6 +23,13 @@ namespace fs = std::filesystem;
 namespace {
     constexpr float PI = 3.14159265f;
 
+    // Global hotkey ids; each doubles as its bit position in m_pendingHotkeys
+    enum HotkeyId : int {
+        HOTKEY_PLAY_PAUSE = 1,
+        HOTKEY_NEXT       = 2,
+        HOTKEY_PREVIOUS   = 3
+    };
+
     // Removes every element matching pred (single O(n) pass instead of repeated erase)
     template <typename T, typename Pred>
     void eraseIf(std::vector<T>& vec, Pred pred) {
@@ -89,6 +96,13 @@ DesktopCompanion::~DesktopCompanion() {
     m_weatherCv.notify_all();
     if (m_weatherThread.joinable()) {
         m_weatherThread.join();
+    }
+
+    if (m_hotkeyThread.joinable()) {
+        // Wait for the worker to publish its id, then break its GetMessage loop
+        while (m_hotkeyThreadId == 0) std::this_thread::yield();
+        PostThreadMessage(m_hotkeyThreadId, WM_QUIT, 0, 0);
+        m_hotkeyThread.join();
     }
 }
 
@@ -199,6 +213,7 @@ bool DesktopCompanion::initialize() {
     // 4. Background Workers
     // -------------------------------------------------------------------------
     startWeatherWorker();
+    startHotkeyWorker();
 
     return true;
 }
@@ -422,6 +437,44 @@ void DesktopCompanion::startWeatherWorker() {
             // Sleep until the next poll, waking immediately on shutdown
             m_weatherCv.wait_for(lock, std::chrono::seconds(Config::WEATHER_UPDATE_INTERVAL_SEC),
                                  [this] { return m_stopWeatherThread; });
+        }
+    });
+}
+
+/**
+ *  Registers system-wide Ctrl+Alt media hotkeys on a dedicated message thread.
+ * WM_HOTKEY is posted to the registering thread's queue; SFML's event pump would
+ * swallow it on the main thread, so the worker just flags presses for the main loop.
+ */
+void DesktopCompanion::startHotkeyWorker() {
+    m_hotkeyThread = std::thread([this]() {
+        // Force creation of this thread's message queue before publishing its id,
+        // so the destructor's PostThreadMessage(WM_QUIT) can never be dropped
+        MSG msg;
+        PeekMessage(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+        m_hotkeyThreadId = GetCurrentThreadId();
+
+        const struct { int id; unsigned int key; const char* action; } hotkeys[] = {
+            { HOTKEY_PLAY_PAUSE, Config::HOTKEY_PLAY_PAUSE, "play/pause" },
+            { HOTKEY_NEXT,       Config::HOTKEY_NEXT,       "next track" },
+            { HOTKEY_PREVIOUS,   Config::HOTKEY_PREVIOUS,   "previous track" }
+        };
+
+        for (const auto& hk : hotkeys) {
+            if (!RegisterHotKey(nullptr, hk.id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, hk.key)) {
+                std::cerr << "[Warning] Ctrl+Alt+" << static_cast<char>(hk.key) << " (" << hk.action
+                          << ") is already used by another app; global hotkey disabled." << std::endl;
+            }
+        }
+
+        while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_HOTKEY) {
+                m_pendingHotkeys.fetch_or(1u << msg.wParam);
+            }
+        }
+
+        for (const auto& hk : hotkeys) {
+            UnregisterHotKey(nullptr, hk.id);
         }
     });
 }
@@ -943,6 +996,14 @@ void DesktopCompanion::drawSootSprite(const SootSprite& soot) {
  */
 void DesktopCompanion::processEvents() {
     // -------------------------------------------------------------------------
+    // Global Media Hotkeys (flagged by the hotkey thread)
+    // -------------------------------------------------------------------------
+    const unsigned int hotkeys = m_pendingHotkeys.exchange(0);
+    if (hotkeys & (1u << HOTKEY_PLAY_PAUSE)) toggleMusic();
+    if (hotkeys & (1u << HOTKEY_NEXT))       nextTrack();
+    if (hotkeys & (1u << HOTKEY_PREVIOUS))   previousTrack();
+
+    // -------------------------------------------------------------------------
     // Catbus Clock Window Event Loop
     // -------------------------------------------------------------------------
     if (m_clockWindow.isOpen()) {
@@ -1005,6 +1066,17 @@ void DesktopCompanion::processEvents() {
                     m_window.close();
                     if (m_clockWindow.isOpen()) m_clockWindow.close();
                     return;
+
+                // Media keys while Totoro is focused
+                case sf::Keyboard::Scan::Space:
+                    toggleMusic();
+                    break;
+                case sf::Keyboard::Scan::Right:
+                    nextTrack();
+                    break;
+                case sf::Keyboard::Scan::Left:
+                    previousTrack();
+                    break;
 
                 // Debug key 'R': toggle manual rain simulation
                 case sf::Keyboard::Scan::R:
