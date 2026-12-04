@@ -9,15 +9,18 @@
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
+#include <filesystem>
 
 #include "Config.hpp"
 #include "Particles.hpp"
 #include "AudioMonitor.hpp"
+#include "Settings.hpp"
+#include "Tray.hpp"
 
 // Weather snapshot produced by the background worker and consumed on the main thread
 struct WeatherReport {
     bool        isRaining = false;
-    float       tempF     = 82.0f;
+    float       temp      = 82.0f; // In the units requested from the API
     std::string condition = "Sunny";
 };
 
@@ -64,13 +67,27 @@ private:
     void mediaNext();
     void mediaPrevious();
     void toggleMusicSource();
+    void setMusicSource(MusicSource source, bool persist = true);
     void updateSystemAudio(float dt);
     std::string currentTrackLabel() const;
+
+    // Settings, Tray & Window Management
+    void saveSettings();
+    void checkSettingsFile(float dt);
+    void applySettings(const Settings& previous);
+    void handleTrayCommands();
+    void syncTrayMenu();
+    void setTotoroVisible(bool visible);
+    void setCatbusVisible(bool visible);
+    void placeWindows();
+    void dragWindow(sf::RenderWindow& window, std::optional<sf::Vector2i>& saved);
+    void cyclePomodoro();
+    void quit();
 
     // Event & Background Threads
     void processEvents();
     void startWeatherWorker();
-    void startHotkeyWorker();
+    void stopWeatherWorker();
     bool isMainWindowAnimating() const;
     void render(bool redrawMain);
 
@@ -90,9 +107,15 @@ private:
     std::optional<sf::Text>    m_catbusClockText;
     std::string                m_catbusSignString; // Cached to skip redundant text re-layout
 
+    // User Settings (settings.ini, reloaded automatically when edited)
+    Settings                   m_settings;
+    std::filesystem::path      m_settingsPath;
+    std::filesystem::file_time_type m_settingsWriteTime{};
+    float                      m_settingsCheckTimer = 0.0f;
+
     // Pomodoro Timer State
     PomodoroMode               m_pomodoroMode = PomodoroMode::Clock;
-    float                      m_pomodoroTimeRemaining = Config::FOCUS_DURATION_SEC;
+    float                      m_pomodoroTimeRemaining = 0.0f;
     bool                       m_pomodoroRunning = false;
 
     // Font & UI Text
@@ -103,7 +126,7 @@ private:
     std::string                m_localTrackName;  // Current file in the Local playlist
 
     // Audio Player State
-    std::vector<std::string>   m_playlist;
+    std::vector<std::filesystem::path> m_playlist;
     std::vector<size_t>        m_history;
     size_t                     m_currentTrackIndex = 0;
     std::mt19937               m_rng{std::random_device{}()};
@@ -116,7 +139,6 @@ private:
 
     // System Audio (any app) & Music Source Routing
     SystemAudioMonitor         m_systemAudio;
-    MusicSource                m_musicSource = MusicSource::System;
     bool                       m_systemAudioActive = false; // Sustained sound from any app
     float                      m_systemSoundTime   = 0.0f;
     float                      m_systemSilenceTime = 0.0f;
@@ -137,10 +159,8 @@ private:
     std::optional<WeatherReport>   m_pendingWeather;   // Guarded by m_weatherMutex
     bool                           m_stopWeatherThread = false; // Guarded by m_weatherMutex
 
-    // Global Hotkey Thread (owns the RegisterHotKey message loop)
-    std::thread                    m_hotkeyThread;
-    std::atomic<unsigned long>     m_hotkeyThreadId{0};
-    std::atomic<unsigned int>      m_pendingHotkeys{0}; // Bitmask of hotkey ids pressed since last frame
+    // Tray icon + global hotkeys (own thread; queues commands for the main loop)
+    TrayController                 m_tray;
 
     sf::Clock                  m_animClock;
     sf::Music                  m_music;

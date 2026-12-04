@@ -23,13 +23,21 @@ namespace fs = std::filesystem;
 namespace {
     constexpr float PI = 3.14159265f;
 
-    // Global hotkey ids; each doubles as its bit position in m_pendingHotkeys
-    enum HotkeyId : int {
-        HOTKEY_PLAY_PAUSE    = 1,
-        HOTKEY_NEXT          = 2,
-        HOTKEY_PREVIOUS      = 3,
-        HOTKEY_TOGGLE_SOURCE = 4
-    };
+    TrayController::Hotkeys hotkeysFrom(const Settings& settings) {
+        TrayController::Hotkeys keys;
+        keys.playPause    = settings.hotkeyPlayPause;
+        keys.next         = settings.hotkeyNext;
+        keys.previous     = settings.hotkeyPrevious;
+        keys.toggleSource = settings.hotkeyToggleSource;
+        return keys;
+    }
+
+    // True if a window at pos would be at least partly visible on some monitor
+    // (a saved position can point at a monitor that has since been unplugged)
+    bool isOnAnyMonitor(sf::Vector2i pos, sf::Vector2u size) {
+        RECT rect{pos.x, pos.y, pos.x + static_cast<LONG>(size.x), pos.y + static_cast<LONG>(size.y)};
+        return MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) != nullptr;
+    }
 
     // Removes every element matching pred (single O(n) pass instead of repeated erase)
     template <typename T, typename Pred>
@@ -86,25 +94,11 @@ namespace {
 
 /**
  *  Destructor for DesktopCompanion.
- * Wakes the OpenWeatherMap worker thread immediately and joins it before
- * destruction to prevent dangling thread exceptions.
+ * Wakes and joins the weather worker, then removes the tray icon and hotkeys.
  */
 DesktopCompanion::~DesktopCompanion() {
-    {
-        std::lock_guard<std::mutex> lock(m_weatherMutex);
-        m_stopWeatherThread = true;
-    }
-    m_weatherCv.notify_all();
-    if (m_weatherThread.joinable()) {
-        m_weatherThread.join();
-    }
-
-    if (m_hotkeyThread.joinable()) {
-        // Wait for the worker to publish its id, then break its GetMessage loop
-        while (m_hotkeyThreadId == 0) std::this_thread::yield();
-        PostThreadMessage(m_hotkeyThreadId, WM_QUIT, 0, 0);
-        m_hotkeyThread.join();
-    }
+    stopWeatherWorker();
+    m_tray.stop();
 }
 
 // =============================================================================
@@ -116,6 +110,13 @@ DesktopCompanion::~DesktopCompanion() {
  * @return True if essential assets and window creation succeed, false otherwise.
  */
 bool DesktopCompanion::initialize() {
+    // Load settings first; saving straight back creates the file on first run
+    // and fills in any keys added by newer versions
+    m_settingsPath = Settings::defaultPath();
+    m_settings     = Settings::load(m_settingsPath);
+    saveSettings();
+    std::cout << "[Info] Settings: " << m_settingsPath.u8string() << std::endl;
+
     // -------------------------------------------------------------------------
     // 1. Load Main Totoro Sprite Sheets & Chroma Key Processing
     // -------------------------------------------------------------------------
@@ -148,14 +149,6 @@ bool DesktopCompanion::initialize() {
                                    static_cast<unsigned int>(windowHeight)}),
                     "Totoro Companion", sf::Style::None);
 
-    // Desktop work area (screen minus taskbar); falls back to the full primary screen
-    RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0);
-
-    // Position window at bottom-right corner of desktop work area (above taskbar)
-    m_window.setPosition({workArea.right - static_cast<int>(windowWidth),
-                          workArea.bottom - static_cast<int>(windowHeight)});
-
     // Apply Win32 WS_EX_LAYERED style to make green background transparent
     applyWin32TransparentStyle(m_window.getNativeHandle(), Config::CHROMA_KEY);
 
@@ -187,15 +180,14 @@ bool DesktopCompanion::initialize() {
                                             static_cast<unsigned int>(clockHeight)}),
                              "Catbus Clock", sf::Style::None);
 
-        // Position Catbus at the top-right corner of the desktop work area
-        m_clockWindow.setPosition({workArea.right - static_cast<int>(Config::CATBUS_STANDALONE_WIDTH),
-                                   workArea.top});
-
         applyWin32TransparentStyle(m_clockWindow.getNativeHandle(), Config::CHROMA_KEY);
 
         m_catbusSprite.emplace(m_catbusTexture);
         m_catbusSprite->setScale({clockScale, clockScale});
     }
+
+    // Saved positions (or the default corners), then the saved visibility
+    placeWindows();
 
     // Pick random initial track if playlist is non-empty
     if (!m_playlist.empty()) {
@@ -209,14 +201,232 @@ bool DesktopCompanion::initialize() {
     m_starShape.setPointCount(12);
 
     // -------------------------------------------------------------------------
-    // 4. Background Workers
+    // 4. Tray Icon, Hotkeys & Background Workers
     // -------------------------------------------------------------------------
+    TrayController::refreshStartWithWindowsPath();
+    const bool hasTray = m_tray.start(m_idleTexture.copyToImage(),
+                                      sf::IntRect({0, 0}, {m_frameWidth, m_frameHeight}),
+                                      Config::CHROMA_KEY, hotkeysFrom(m_settings), m_settingsPath);
+    if (!hasTray) {
+        m_settings.showTotoro = true; // Without a tray icon, a hidden Totoro couldn't be brought back
+    }
+
+    setTotoroVisible(m_settings.showTotoro);
+    setCatbusVisible(m_settings.showCatbus);
+    syncTrayMenu();
+
     startWeatherWorker();
-    startHotkeyWorker();
     m_systemAudio.start();
     updateMarqueeText();
 
     return true;
+}
+
+// =============================================================================
+// Settings, Tray & Window Management
+// =============================================================================
+
+/**
+ *  Writes settings.ini and remembers its timestamp so our own write
+ * isn't mistaken for a user edit.
+ */
+void DesktopCompanion::saveSettings() {
+    if (!m_settings.save(m_settingsPath)) return;
+    std::error_code ec;
+    m_settingsWriteTime = fs::last_write_time(m_settingsPath, ec);
+}
+
+/**
+ *  Reloads settings.ini once per second if it was edited (e.g. via "Edit settings...").
+ */
+void DesktopCompanion::checkSettingsFile(float dt) {
+    m_settingsCheckTimer -= dt;
+    if (m_settingsCheckTimer > 0.0f) return;
+    m_settingsCheckTimer = Config::SETTINGS_POLL_SEC;
+
+    std::error_code ec;
+    const auto writeTime = fs::last_write_time(m_settingsPath, ec);
+    if (ec || writeTime == m_settingsWriteTime) return;
+    m_settingsWriteTime = writeTime;
+
+    const Settings previous = m_settings;
+    m_settings = Settings::load(m_settingsPath);
+    applySettings(previous);
+    std::cout << "[Info] Settings reloaded" << std::endl;
+}
+
+/**
+ *  Applies everything that differs from the previous settings. Expensive work
+ * (weather restart, playlist rescan) only happens when its inputs changed.
+ */
+void DesktopCompanion::applySettings(const Settings& previous) {
+    const Settings& s = m_settings;
+
+    if (s.city != previous.city || s.weatherApiKey != previous.weatherApiKey ||
+        s.metric != previous.metric || s.weatherUpdateMinutes != previous.weatherUpdateMinutes) {
+        if (s.metric != previous.metric) {
+            // Convert the shown reading until the next fetch arrives in the new units
+            m_currentTemp = s.metric ? (m_currentTemp - 32.0f) * 5.0f / 9.0f
+                                     : m_currentTemp * 9.0f / 5.0f + 32.0f;
+        }
+        stopWeatherWorker();
+        startWeatherWorker();
+    }
+
+    if (s.musicFolder != previous.musicFolder) {
+        m_music.stop();
+        m_hasAudio   = false;
+        m_wasPlaying = false;
+        m_history.clear();
+        m_localTrackName.clear();
+        scanPlaylist();
+        if (!m_playlist.empty()) loadTrack(randomTrackIndex(), false);
+    }
+
+    if (s.musicSource != previous.musicSource) {
+        const MusicSource wanted = s.musicSource;
+        m_settings.musicSource = previous.musicSource;
+        setMusicSource(wanted, false); // Already in the file
+    }
+
+    m_tray.setHotkeys(hotkeysFrom(s));
+
+    if (s.totoroPosition != previous.totoroPosition || s.catbusPosition != previous.catbusPosition) {
+        placeWindows();
+    }
+    setTotoroVisible(s.showTotoro);
+    setCatbusVisible(s.showCatbus);
+
+    updateMarqueeText();
+    syncTrayMenu();
+}
+
+/**
+ *  Runs the actions chosen from the tray menu or via global hotkeys.
+ */
+void DesktopCompanion::handleTrayCommands() {
+    const unsigned int commands = m_tray.takeCommands();
+    if (commands == 0) return;
+
+    if (commands & TrayController::CmdQuit) {
+        quit();
+        return;
+    }
+
+    if (commands & TrayController::CmdPlayPause)    mediaPlayPause();
+    if (commands & TrayController::CmdNext)         mediaNext();
+    if (commands & TrayController::CmdPrevious)     mediaPrevious();
+    if (commands & TrayController::CmdToggleSource) toggleMusicSource();
+    if (commands & TrayController::CmdSourceSystem) setMusicSource(MusicSource::System);
+    if (commands & TrayController::CmdSourceLocal)  setMusicSource(MusicSource::Local);
+
+    bool changed = false;
+    if (commands & TrayController::CmdToggleTotoro) {
+        setTotoroVisible(!m_settings.showTotoro);
+        changed = true;
+    }
+    if (commands & TrayController::CmdToggleCatbus) {
+        setCatbusVisible(!m_settings.showCatbus);
+        changed = true;
+    }
+    if (commands & TrayController::CmdResetPositions) {
+        m_settings.totoroPosition.reset();
+        m_settings.catbusPosition.reset();
+        placeWindows();
+        changed = true;
+    }
+    if (changed) saveSettings();
+
+    syncTrayMenu();
+}
+
+/**
+ *  Mirrors state shown as checkmarks in the tray menu.
+ */
+void DesktopCompanion::syncTrayMenu() {
+    m_tray.setMenuState(m_settings.musicSource == MusicSource::Local,
+                        m_settings.showTotoro,
+                        m_settings.showCatbus && m_clockWindow.isOpen());
+}
+
+void DesktopCompanion::setTotoroVisible(bool visible) {
+    m_settings.showTotoro = visible;
+    m_window.setVisible(visible);
+    if (visible) m_mainDirty = true;
+}
+
+void DesktopCompanion::setCatbusVisible(bool visible) {
+    m_settings.showCatbus = visible;
+    if (!m_clockWindow.isOpen()) return;
+    m_clockWindow.setVisible(visible);
+    if (visible) m_clockDirty = true;
+}
+
+/**
+ *  Moves both windows to their saved positions, or to the default corners of the
+ * work area (Totoro bottom-right above the taskbar, Catbus top-right) when unset
+ * or no longer on any monitor.
+ */
+void DesktopCompanion::placeWindows() {
+    // Desktop work area (screen minus taskbar); falls back to the full primary screen
+    RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0);
+
+    auto place = [](sf::RenderWindow& window, const std::optional<sf::Vector2i>& saved, sf::Vector2i fallback) {
+        const bool useSaved = saved && isOnAnyMonitor(*saved, window.getSize());
+        window.setPosition(useSaved ? *saved : fallback);
+    };
+
+    const sf::Vector2u mainSize = m_window.getSize();
+    place(m_window, m_settings.totoroPosition,
+          {workArea.right - static_cast<int>(mainSize.x), workArea.bottom - static_cast<int>(mainSize.y)});
+
+    if (m_clockWindow.isOpen()) {
+        place(m_clockWindow, m_settings.catbusPosition,
+              {workArea.right - static_cast<int>(m_clockWindow.getSize().x), workArea.top});
+    }
+}
+
+/**
+ *  Hands a left-button drag to Windows (borderless windows have no title bar) and
+ * saves the new position once the drag ends. WM_NCLBUTTONDOWN on HTCAPTION runs
+ * the system move loop, so SendMessage returns only after the mouse is released.
+ */
+void DesktopCompanion::dragWindow(sf::RenderWindow& window, std::optional<sf::Vector2i>& saved) {
+    const sf::Vector2i before = window.getPosition();
+
+    HWND hwnd = static_cast<HWND>(window.getNativeHandle());
+    ReleaseCapture();
+    SendMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+
+    const sf::Vector2i after = window.getPosition();
+    if (after != before) {
+        saved = after;
+        saveSettings();
+    }
+}
+
+/**
+ *  Clock -> Focus -> Break -> Clock, using the configured session lengths.
+ */
+void DesktopCompanion::cyclePomodoro() {
+    if (m_pomodoroMode == PomodoroMode::Clock) {
+        m_pomodoroMode = PomodoroMode::Focus;
+        m_pomodoroTimeRemaining = m_settings.focusMinutes * 60.0f;
+        m_pomodoroRunning = true;
+    } else if (m_pomodoroMode == PomodoroMode::Focus) {
+        m_pomodoroMode = PomodoroMode::Break;
+        m_pomodoroTimeRemaining = m_settings.breakMinutes * 60.0f;
+        m_pomodoroRunning = true;
+    } else {
+        m_pomodoroMode = PomodoroMode::Clock;
+        m_pomodoroRunning = false;
+    }
+}
+
+void DesktopCompanion::quit() {
+    if (m_clockWindow.isOpen()) m_clockWindow.close();
+    m_window.close();
 }
 
 /**
@@ -263,9 +473,11 @@ void DesktopCompanion::run() {
         float dt = deltaClock.restart().asSeconds();
         processEvents();
         if (!m_window.isOpen()) break;
+        checkSettingsFile(dt);
         updateAnimation(dt);
 
-        const bool animating = isMainWindowAnimating();
+        // A hidden Totoro needs no frames; particles still advance at the idle rate
+        const bool animating = m_settings.showTotoro && isMainWindowAnimating();
         render(animating || m_wasAnimating || m_mainDirty);
         m_wasAnimating = animating;
 
@@ -296,10 +508,11 @@ bool DesktopCompanion::isMainWindowAnimating() const {
 void DesktopCompanion::updateMarqueeText() {
     if (!m_hasFont) return;
 
-    int tempF = static_cast<int>(std::round(m_currentTemp));
+    const int temp = static_cast<int>(std::round(m_currentTemp));
+    const std::string& city = m_settings.displayCity.empty() ? m_settings.city : m_settings.displayCity;
 
-    std::string rawText = currentTrackLabel() + "   |   " + Config::DISPLAY_CITY_NAME +
-                          "  :  " + std::to_string(tempF) + "\xC2\xB0" + "F  (" + m_weatherCondition + ")";
+    std::string rawText = currentTrackLabel() + "   |   " + city + "  :  " + std::to_string(temp) +
+                          "\xC2\xB0" + (m_settings.metric ? "C" : "F") + "  (" + m_weatherCondition + ")";
 
     m_trackText.emplace(m_font, sf::String::fromUtf8(rawText.begin(), rawText.end()), 18);
     m_trackText->setFillColor(sf::Color::White);
@@ -435,16 +648,19 @@ void DesktopCompanion::spawnRainSplash(sf::Vector2f hitPos, float bounceDirX) {
  * thread picks up in applyPendingWeather().
  */
 void DesktopCompanion::startWeatherWorker() {
-    const std::string apiKey = loadWeatherApiKey(Config::WEATHER_API_KEY_FILE);
-    if (apiKey.empty()) {
-        std::cout << "[Info] No OpenWeatherMap API key found (" << Config::WEATHER_API_KEY_FILE
-                  << " or OPENWEATHER_API_KEY); live weather disabled." << std::endl;
+    std::string apiKey = m_settings.weatherApiKey;
+    if (apiKey.empty()) apiKey = loadWeatherApiKey(Config::WEATHER_API_KEY_FILE);
+    if (apiKey.empty() || m_settings.city.empty()) {
+        std::cout << "[Info] No OpenWeatherMap API key or city set (settings.ini, " << Config::WEATHER_API_KEY_FILE
+                  << ", or OPENWEATHER_API_KEY); live weather disabled." << std::endl;
         return;
     }
 
-    m_weatherThread = std::thread([this, apiKey]() {
-        const std::string path = "/data/2.5/weather?q=" + Config::CITY_NAME + "&appid=" + apiKey + "&units=imperial";
+    const std::string path = "/data/2.5/weather?q=" + urlEncode(m_settings.city) + "&appid=" + urlEncode(apiKey) +
+                             "&units=" + (m_settings.metric ? "metric" : "imperial");
+    const auto interval = std::chrono::minutes(m_settings.weatherUpdateMinutes);
 
+    m_weatherThread = std::thread([this, path, interval]() {
         std::unique_lock<std::mutex> lock(m_weatherMutex);
         while (!m_stopWeatherThread) {
             lock.unlock();
@@ -459,49 +675,28 @@ void DesktopCompanion::startWeatherWorker() {
             }
 
             // Sleep until the next poll, waking immediately on shutdown
-            m_weatherCv.wait_for(lock, std::chrono::seconds(Config::WEATHER_UPDATE_INTERVAL_SEC),
-                                 [this] { return m_stopWeatherThread; });
+            m_weatherCv.wait_for(lock, interval, [this] { return m_stopWeatherThread; });
         }
     });
 }
 
 /**
- *  Registers system-wide Ctrl+Alt media hotkeys on a dedicated message thread.
- * WM_HOTKEY is posted to the registering thread's queue; SFML's event pump would
- * swallow it on the main thread, so the worker just flags presses for the main loop.
+ *  Wakes and joins the weather worker (if running) and drops any unapplied
+ * report, so it can be restarted with new settings.
  */
-void DesktopCompanion::startHotkeyWorker() {
-    m_hotkeyThread = std::thread([this]() {
-        // Force creation of this thread's message queue before publishing its id,
-        // so the destructor's PostThreadMessage(WM_QUIT) can never be dropped
-        MSG msg;
-        PeekMessage(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
-        m_hotkeyThreadId = GetCurrentThreadId();
+void DesktopCompanion::stopWeatherWorker() {
+    {
+        std::lock_guard<std::mutex> lock(m_weatherMutex);
+        m_stopWeatherThread = true;
+    }
+    m_weatherCv.notify_all();
+    if (m_weatherThread.joinable()) {
+        m_weatherThread.join();
+    }
 
-        const struct { int id; unsigned int key; const char* action; } hotkeys[] = {
-            { HOTKEY_PLAY_PAUSE, Config::HOTKEY_PLAY_PAUSE, "play/pause" },
-            { HOTKEY_NEXT,       Config::HOTKEY_NEXT,       "next track" },
-            { HOTKEY_PREVIOUS,   Config::HOTKEY_PREVIOUS,   "previous track" },
-            { HOTKEY_TOGGLE_SOURCE, Config::HOTKEY_TOGGLE_SOURCE, "switch music source" }
-        };
-
-        for (const auto& hk : hotkeys) {
-            if (!RegisterHotKey(nullptr, hk.id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, hk.key)) {
-                std::cerr << "[Warning] Ctrl+Alt+" << static_cast<char>(hk.key) << " (" << hk.action
-                          << ") is already used by another app; global hotkey disabled." << std::endl;
-            }
-        }
-
-        while (GetMessage(&msg, nullptr, 0, 0) > 0) {
-            if (msg.message == WM_HOTKEY) {
-                m_pendingHotkeys.fetch_or(1u << msg.wParam);
-            }
-        }
-
-        for (const auto& hk : hotkeys) {
-            UnregisterHotKey(nullptr, hk.id);
-        }
-    });
+    std::lock_guard<std::mutex> lock(m_weatherMutex);
+    m_stopWeatherThread = false;
+    m_pendingWeather.reset();
 }
 
 /**
@@ -516,7 +711,7 @@ void DesktopCompanion::applyPendingWeather() {
     if (!report) return;
 
     m_isRaining        = report->isRaining;
-    m_currentTemp      = report->tempF;
+    m_currentTemp      = report->temp;
     m_weatherCondition = std::move(report->condition);
     updateMarqueeText();
 }
@@ -526,24 +721,25 @@ void DesktopCompanion::applyPendingWeather() {
 // =============================================================================
 
 /**
- *  Scans directories (`assets/music/`, `assets/`, fallback) for valid audio files.
+ *  Scans the configured music folder (then `assets/`, then a single fallback file)
+ * for audio files. Paths stay as fs::path so non-ASCII file names work.
  */
 void DesktopCompanion::scanPlaylist() {
     m_playlist.clear();
 
-    auto collectFrom = [this](const std::string& dir) {
+    auto collectFrom = [this](const fs::path& dir) {
         std::error_code ec;
         if (!fs::is_directory(dir, ec)) return;
 
         for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            if (entry.is_regular_file() && isAudioExtension(entry.path())) {
-                m_playlist.push_back(entry.path().string());
+            if (entry.is_regular_file(ec) && isAudioExtension(entry.path())) {
+                m_playlist.push_back(entry.path());
             }
         }
         std::sort(m_playlist.begin(), m_playlist.end());
     };
 
-    collectFrom(Config::MUSIC_DIR);
+    collectFrom(fs::u8path(m_settings.musicFolder));
     if (m_playlist.empty()) collectFrom("assets/");
 
     if (m_playlist.empty() && fs::exists(Config::SINGLE_AUDIO_FALLBACK)) {
@@ -562,9 +758,9 @@ bool DesktopCompanion::loadTrack(size_t index, bool startPlaying) {
 
     m_music.stop();
 
-    const std::string& path = m_playlist[index];
+    const fs::path& path = m_playlist[index];
     if (!m_music.openFromFile(path)) {
-        std::cerr << "[Error] Failed to open track: " << path << std::endl;
+        std::cerr << "[Error] Failed to open track: " << path.u8string() << std::endl;
         return false;
     }
 
@@ -593,7 +789,7 @@ bool DesktopCompanion::loadTrack(size_t index, bool startPlaying) {
     m_hasAudio = true;
     m_currentTrackIndex = index;
 
-    m_localTrackName = fs::path(path).stem().string();
+    m_localTrackName = path.stem().u8string();
     updateMarqueeText();
     m_textXPos = static_cast<float>(m_window.getSize().x);
 
@@ -709,7 +905,7 @@ void DesktopCompanion::nextTrack() {
  *  Play/Pause for the active music source.
  */
 void DesktopCompanion::mediaPlayPause() {
-    if (m_musicSource == MusicSource::System) {
+    if (m_settings.musicSource == MusicSource::System) {
         sendMediaKey(MediaKey::PlayPause);
     } else {
         toggleMusic();
@@ -720,7 +916,7 @@ void DesktopCompanion::mediaPlayPause() {
  *  Next track for the active music source.
  */
 void DesktopCompanion::mediaNext() {
-    if (m_musicSource == MusicSource::System) {
+    if (m_settings.musicSource == MusicSource::System) {
         sendMediaKey(MediaKey::Next);
     } else {
         nextTrack();
@@ -731,7 +927,7 @@ void DesktopCompanion::mediaNext() {
  *  Previous track for the active music source.
  */
 void DesktopCompanion::mediaPrevious() {
-    if (m_musicSource == MusicSource::System) {
+    if (m_settings.musicSource == MusicSource::System) {
         sendMediaKey(MediaKey::Previous);
     } else {
         previousTrack();
@@ -743,27 +939,34 @@ void DesktopCompanion::mediaPrevious() {
  * Leaving Local pauses its playback so the two never play over each other.
  */
 void DesktopCompanion::toggleMusicSource() {
-    if (m_musicSource == MusicSource::Local) {
-        m_musicSource = MusicSource::System;
-        if (m_isPlaying) {
-            m_music.pause();
-            m_wasPlaying = false;
-        }
-    } else {
-        m_musicSource = MusicSource::Local;
+    setMusicSource(m_settings.musicSource == MusicSource::Local ? MusicSource::System : MusicSource::Local);
+}
+
+/**
+ *  Selects the music source, remembering it in settings.ini unless persist is false.
+ */
+void DesktopCompanion::setMusicSource(MusicSource source, bool persist) {
+    if (source == m_settings.musicSource) return;
+    m_settings.musicSource = source;
+
+    if (source == MusicSource::System && m_isPlaying) {
+        m_music.pause();
+        m_wasPlaying = false;
     }
 
     std::cout << "[Info] Music source: "
-              << (m_musicSource == MusicSource::System ? "System (Spotify/YouTube/any app)" : "Local playlist")
+              << (source == MusicSource::System ? "System (Spotify/YouTube/any app)" : "Local playlist")
               << std::endl;
     updateMarqueeText();
+    syncTrayMenu();
+    if (persist) saveSettings();
 }
 
 /**
  *  Marquee label for the active source's current track.
  */
 std::string DesktopCompanion::currentTrackLabel() const {
-    if (m_musicSource == MusicSource::Local) return m_localTrackName;
+    if (m_settings.musicSource == MusicSource::Local) return m_localTrackName;
     return m_nowPlayingTitle.empty() ? std::string("Now Playing") : m_nowPlayingTitle;
 }
 
@@ -774,7 +977,7 @@ std::string DesktopCompanion::currentTrackLabel() const {
  * @param dt Delta time in seconds since last frame.
  */
 void DesktopCompanion::updateSystemAudio(float dt) {
-    if (m_systemAudio.rms() > Config::SYSTEM_AUDIO_THRESHOLD) {
+    if (m_systemAudio.rms() > m_settings.audioThreshold) {
         m_systemSoundTime  += dt;
         m_systemSilenceTime = 0.0f;
     } else {
@@ -783,7 +986,7 @@ void DesktopCompanion::updateSystemAudio(float dt) {
     }
     m_systemAudioActive = m_systemSoundTime > 0.4f;
 
-    if (m_musicSource != MusicSource::System) return;
+    if (m_settings.musicSource != MusicSource::System) return;
 
     m_nowPlayingTimer -= dt;
     if (m_nowPlayingTimer <= 0.0f) {
@@ -836,7 +1039,7 @@ void DesktopCompanion::updateAnimation(float dt) {
     m_isPlaying = m_hasAudio && m_music.getStatus() == sf::Music::Status::Playing;
 
     updateSystemAudio(dt);
-    m_sourcePlaying = (m_musicSource == MusicSource::Local) ? m_isPlaying : m_systemAudioActive;
+    m_sourcePlaying = (m_settings.musicSource == MusicSource::Local) ? m_isPlaying : m_systemAudioActive;
     m_musicActive   = m_isPlaying || m_systemAudioActive;
 
     const float windowWidth  = static_cast<float>(m_window.getSize().x);
@@ -1131,21 +1334,21 @@ void DesktopCompanion::drawSootSprite(const SootSprite& soot) {
  */
 void DesktopCompanion::processEvents() {
     // -------------------------------------------------------------------------
-    // Global Media Hotkeys (flagged by the hotkey thread)
+    // Tray Menu & Global Hotkeys (queued by the tray thread)
     // -------------------------------------------------------------------------
-    const unsigned int hotkeys = m_pendingHotkeys.exchange(0);
-    if (hotkeys & (1u << HOTKEY_PLAY_PAUSE))    mediaPlayPause();
-    if (hotkeys & (1u << HOTKEY_NEXT))          mediaNext();
-    if (hotkeys & (1u << HOTKEY_PREVIOUS))      mediaPrevious();
-    if (hotkeys & (1u << HOTKEY_TOGGLE_SOURCE)) toggleMusicSource();
+    handleTrayCommands();
+    if (!m_window.isOpen()) return;
 
     // -------------------------------------------------------------------------
     // Catbus Clock Window Event Loop
     // -------------------------------------------------------------------------
     if (m_clockWindow.isOpen()) {
         while (const auto event = m_clockWindow.pollEvent()) {
+            // Alt+F4 on the Catbus hides it; the tray menu brings it back
             if (event->is<sf::Event::Closed>()) {
-                m_clockWindow.close();
+                setCatbusVisible(false);
+                saveSettings();
+                syncTrayMenu();
                 break;
             }
 
@@ -1162,24 +1365,10 @@ void DesktopCompanion::processEvents() {
 
                     // Cycle Pomodoro state on sign board click
                     if (boardBounds.contains(clickPos)) {
-                        if (m_pomodoroMode == PomodoroMode::Clock) {
-                            m_pomodoroMode = PomodoroMode::Focus;
-                            m_pomodoroTimeRemaining = Config::FOCUS_DURATION_SEC;
-                            m_pomodoroRunning = true;
-                        } else if (m_pomodoroMode == PomodoroMode::Focus) {
-                            m_pomodoroMode = PomodoroMode::Break;
-                            m_pomodoroTimeRemaining = Config::BREAK_DURATION_SEC;
-                            m_pomodoroRunning = true;
-                        } else {
-                            m_pomodoroMode = PomodoroMode::Clock;
-                            m_pomodoroRunning = false;
-                        }
+                        cyclePomodoro();
                     }
 
-                    // Forward drag message to Win32 title bar handler for smooth dragging
-                    HWND hwndClock = static_cast<HWND>(m_clockWindow.getNativeHandle());
-                    ReleaseCapture();
-                    SendMessage(hwndClock, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                    dragWindow(m_clockWindow, m_settings.catbusPosition);
                 }
             }
         }
@@ -1190,8 +1379,7 @@ void DesktopCompanion::processEvents() {
     // -------------------------------------------------------------------------
     while (const auto event = m_window.pollEvent()) {
         if (event->is<sf::Event::Closed>()) {
-            m_window.close();
-            if (m_clockWindow.isOpen()) m_clockWindow.close();
+            quit();
             return;
         }
 
@@ -1199,8 +1387,7 @@ void DesktopCompanion::processEvents() {
         if (const auto* keyPressed = event->getIf<sf::Event::KeyPressed>()) {
             switch (keyPressed->scancode) {
                 case sf::Keyboard::Scan::Escape:
-                    m_window.close();
-                    if (m_clockWindow.isOpen()) m_clockWindow.close();
+                    quit();
                     return;
 
                 // Media keys while Totoro is focused
@@ -1230,7 +1417,7 @@ void DesktopCompanion::processEvents() {
                 case sf::Keyboard::Scan::Y:
                     m_currentTemp += (keyPressed->scancode == sf::Keyboard::Scan::Y) ? 10.0f : -10.0f;
                     updateMarqueeText();
-                    std::cout << "[Debug] Temp set to: " << m_currentTemp << "F" << std::endl;
+                    std::cout << "[Debug] Temp set to: " << m_currentTemp << (m_settings.metric ? "C" : "F") << std::endl;
                     break;
 
                 default:
@@ -1270,11 +1457,7 @@ void DesktopCompanion::processEvents() {
                 }
                 else {
                     triggerPetEffect(clickPos);
-
-                    // Pass click drag message directly to Win32 window manager
-                    HWND hwnd = static_cast<HWND>(m_window.getNativeHandle());
-                    ReleaseCapture();
-                    SendMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                    dragWindow(m_window, m_settings.totoroPosition);
                 }
             }
         }
@@ -1296,7 +1479,7 @@ void DesktopCompanion::render(bool redrawMain) {
     // -------------------------------------------------------------------------
     // 1. Render Catbus Window (only when the sign text changes)
     // -------------------------------------------------------------------------
-    if (m_clockWindow.isOpen() && m_clockDirty) {
+    if (m_clockWindow.isOpen() && m_settings.showCatbus && m_clockDirty) {
         m_clockDirty = false;
         m_clockWindow.clear(Config::CHROMA_KEY);
         if (m_catbusSprite) {
@@ -1311,7 +1494,7 @@ void DesktopCompanion::render(bool redrawMain) {
     // -------------------------------------------------------------------------
     // 2. Render Primary Totoro Companion Window
     // -------------------------------------------------------------------------
-    if (!redrawMain) return;
+    if (!redrawMain || !m_settings.showTotoro) return;
     m_mainDirty = false;
     m_window.clear(Config::CHROMA_KEY);
 

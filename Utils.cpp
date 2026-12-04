@@ -1,6 +1,7 @@
 #include "Utils.hpp"
 #include <windows.h>
 #include <wininet.h>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
@@ -30,6 +31,21 @@ std::string loadWeatherApiKey(const std::string& keyFilePath) {
     std::string key;
     file >> key; // First whitespace-delimited token; tolerates trailing newlines
     return key;
+}
+
+std::string urlEncode(const std::string& value) {
+    static const char HEX[] = "0123456789ABCDEF";
+    std::string encoded;
+    for (unsigned char c : value) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            encoded += static_cast<char>(c);
+        } else {
+            encoded += '%';
+            encoded += HEX[c >> 4];
+            encoded += HEX[c & 0x0F];
+        }
+    }
+    return encoded;
 }
 
 std::string fetchURL(const std::string& host, const std::string& path) {

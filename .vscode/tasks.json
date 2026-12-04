@@ -31,7 +31,9 @@
           "-lwinmm",
           "-lgdi32",
           "-lwininet",
-          "-lole32"
+          "-lole32",
+          "-lshell32",
+          "-ladvapi32"
         ],
         "options": {
           "cwd": "${workspaceFolder}"
@@ -74,7 +76,9 @@
           "-lwinmm",
           "-lgdi32",
           "-lwininet",
-          "-lole32"
+          "-lole32",
+          "-lshell32",
+          "-ladvapi32"
         ],
         "options": {
           "cwd": "${workspaceFolder}"

@@ -8,6 +8,9 @@ std::string getCurrentTimeString();
 // Reads the OpenWeatherMap API key from the OPENWEATHER_API_KEY env var or a key file
 std::string loadWeatherApiKey(const std::string& keyFilePath);
 
+// Percent-encodes a query-string value ("New York,US" -> "New%20York%2CUS")
+std::string urlEncode(const std::string& value);
+
 // WinINet HTTPS network query helper
 std::string fetchURL(const std::string& host, const std::string& path);
 

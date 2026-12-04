@@ -13,12 +13,13 @@ A transparent, interactive C++17 desktop companion and utility widget for Window
 * **Reacts to Any Music on Your PC**:
   * Listens to your PC's audio output (WASAPI loopback), so Totoro bops and Soot Sprites burst on the beat whether music comes from Spotify, YouTube, or anything else.
   * Media controls drive the app that's playing (via standard media keys), and the marquee shows the current Spotify track or YouTube tab title.
-  * A built-in **Local** player is still available for `.mp3`, `.wav`, `.ogg`, and `.flac` files in `assets/music/` (see [Music Sources](#music-sources)).
+  * A built-in **Local** player is still available for `.mp3`, `.wav`, `.ogg`, and `.flac` files in `assets/music/` or any folder you choose (see [Music Sources](#music-sources)).
   * Animated marquee text displays current track details alongside live weather conditions.
 * **Interactive Particle Systems**:
   * **Petting Feedback**: Clicking Totoro triggers a squish animation and spawns multi-colored blooming flower particles.
   * **Weather Particles**: Realistic raindrops with leaf/umbrella collision dynamics and splash particle mechanics.
   * **Susuwatari**: Soot sprites that float up and transform into Star Candy (Konpeitō) particles.
+* **Tray Icon & Settings**: A system tray icon with media controls, show/hide, "Start with Windows", and quit. Everything else is in an editable `settings.ini` that reloads as soon as you save it; window positions are remembered (see [Settings](#settings-settingsini)).
 * **Native Win32 Transparency & Dragging**: Uses Chroma Keying (`LWA_COLORKEY`) for borderless transparency and forwards window drag events to the OS via `WM_NCLBUTTONDOWN`.
 * **BFS Flood-Fill Filtering**: Automatically replaces image background artifacts with chroma key masks at runtime while preserving inner white outlines.
 
@@ -28,14 +29,16 @@ A transparent, interactive C++17 desktop companion and utility widget for Window
 
 ```text
 DesktopTotoro/
-├── Config.hpp            # Global settings, weather API parameters, and Pomodoro enums
+├── Config.hpp            # Build-time constants (asset paths, sprite grid, frame rates) and enums
+├── Settings.hpp/.cpp     # User settings: load/save %APPDATA%\DesktopTotoro\settings.ini
+├── Tray.hpp/.cpp         # Tray icon + menu, global hotkeys, "Start with Windows"
 ├── Particles.hpp         # Flower, Soot Sprite, Raindrop, and RainSplash structs
 ├── Utils.hpp             # Win32, WinINet, JSON parsing, and flood-fill declarations
 ├── Utils.cpp             # Utility implementations (API queries, media keys, transparency keying)
 ├── AudioMonitor.hpp/.cpp # WASAPI loopback capture of system audio for beat detection
 ├── DesktopCompanion.hpp  # Main application class declaration and state management
 ├── DesktopCompanion.cpp  # Core loop, rendering, audio visualizer, and particle physics
-├── main.cpp              # Application entry point
+├── main.cpp              # Entry point (single-instance guard, working directory)
 ├── weather_api_key.txt   # Your OpenWeatherMap key (gitignored, create locally)
 ├── assets/
 │   ├── animations/
@@ -94,13 +97,13 @@ g++ -std=c++17 -g -DSFML_STATIC *.cpp -o main.exe \
   -static \
   -lsfml-audio-s -lsfml-graphics-s -lsfml-window-s -lsfml-system-s \
   -lvorbisenc -lvorbisfile -lvorbis -logg -lFLAC -lfreetype -lharfbuzz \
-  -lopengl32 -lwinmm -lgdi32 -lwininet -lole32
+  -lopengl32 -lwinmm -lgdi32 -lwininet -lole32 -lshell32 -ladvapi32
 ```
 
 #### Compilation Flag Breakdown
 * `-std=c++17`: Enables C++17 filesystem support and SFML 3 requirements.
 * `-DSFML_STATIC`: Tells the SFML headers you are linking the static (`-s`) libraries.
-* `*.cpp`: Compiles all source files (`main.cpp`, `DesktopCompanion.cpp`, `Utils.cpp`, `AudioMonitor.cpp`).
+* `*.cpp`: Compiles all source files (`main.cpp`, `DesktopCompanion.cpp`, `Utils.cpp`, `AudioMonitor.cpp`, `Settings.cpp`, `Tray.cpp`).
 * `-I.../include` / `-L.../lib`: SFML header and library search paths.
 * `-static`: Bakes SFML and the MinGW runtime into `main.exe`, so it needs no DLLs beyond those built into Windows.
 * `-lsfml-*-s`: Static SFML modules. **Order matters**: each library must come before the ones it depends on.
@@ -108,6 +111,7 @@ g++ -std=c++17 -g -DSFML_STATIC *.cpp -o main.exe \
 * `-lopengl32 -lwinmm -lgdi32`: Windows system libraries used by SFML's window/graphics and layered-window transparency.
 * `-lwininet`: Windows Internet API for HTTPS weather fetching.
 * `-lole32`: COM runtime, used by WASAPI to capture system audio.
+* `-lshell32 -ladvapi32`: Tray icon (`Shell_NotifyIcon`) and the "Start with Windows" registry entry.
 
 ---
 
@@ -122,7 +126,23 @@ Two tasks are provided (run via **Terminal → Run Task**):
 
 ## Running
 
-`main.exe` is fully self-contained: no PATH setup or DLL copying is needed. Double-click it, or copy it anywhere **together with the `assets/` folder** (and `weather_api_key.txt`), since it loads those relative to its working directory.
+`main.exe` is fully self-contained: no PATH setup or DLL copying is needed. Keep it **next to the `assets/` folder** (and `weather_api_key.txt`, if you use one). It always loads them from its own folder, so shortcuts and "Start with Windows" work from anywhere.
+
+Only one copy runs at a time; launching it again does nothing while it's already in the tray.
+
+---
+
+## Tray Icon
+
+Totoro adds an icon to the notification area (it may be under the **^** overflow arrow; drag it onto the taskbar to keep it visible). Left- or right-click it for:
+
+* **Play / Pause**, **Next track**, **Previous track** (with their hotkeys shown)
+* **Music source** → System or Local playlist
+* **Show Totoro** / **Show Catbus clock**: hide either window without quitting
+* **Reset window positions**: move both back to their default corners
+* **Start with Windows**: launch automatically when you sign in
+* **Edit settings...**: opens `settings.ini`
+* **Quit**
 
 ---
 
@@ -133,74 +153,80 @@ Totoro reacts to **any** audio playing on your PC, whichever source is selected.
 | Source | Play/Pause, Next, Previous | Marquee shows |
 |---|---|---|
 | **System** (default) | Sent as media keys to the app that's playing (Spotify, YouTube in a browser, most players) | Spotify's current track, or the YouTube tab title |
-| **Local** | Built-in shuffle player for files in `assets/music/` | The file name |
+| **Local** | Built-in shuffle player for files in the music folder (`assets/music/` by default) | The file name |
 
-* Press **`M`** (Totoro focused) or **`Ctrl+Alt+M`** (anywhere) to switch. Switching to System pauses the Local player.
+* Switch with the tray menu, **`M`** (Totoro focused), or **`Ctrl+Alt+M`** (anywhere). Switching to System pauses the Local player. The choice is remembered.
 * Track names come from window titles: Spotify desktop's `Artist - Song` title, or a browser tab whose title contains ` - YouTube` (only the active tab of a browser window is visible to Windows). Other apps still get controls and beat effects; the marquee just says "Now Playing".
-* Brief sounds (notifications) are ignored; audio must play for ~0.4 s to count as music. Tune `SYSTEM_AUDIO_THRESHOLD` in `Config.hpp` if quiet music isn't detected.
+* Brief sounds (notifications) are ignored; audio must play for ~0.4 s to count as music. Adjust `audio_threshold` in `settings.ini` if quiet music isn't detected.
 
 ---
 
 ## Controls & Interaction Guide
 
-* **Left Click + Drag**: Drag Totoro or the Catbus window anywhere across your screens.
+* **Left Click + Drag**: Drag Totoro or the Catbus window anywhere across your screens. Positions are remembered.
 * **Click Totoro**: Trigger squish animation and spawn blooming flower particles.
 * **Hover Over Totoro**: Displays audio media controls (Play/Pause, Previous, Next).
 * **Click Catbus Sign**: Toggle Pomodoro Timer modes:
   * **Mode 1**: Real-time Digital Clock (`hh:mm AM/PM`)
-  * **Mode 2**: Focus Timer (`FOCUS 25:00`)
-  * **Mode 3**: Break Timer (`REST 05:00`)
+  * **Mode 2**: Focus Timer (`FOCUS 25:00`, length set by `focus_minutes`)
+  * **Mode 3**: Break Timer (`REST 05:00`, length set by `break_minutes`)
 * **Global Media Hotkeys** (work from any app, no need to focus Totoro):
   * **`Ctrl+Alt+P`**: Play / Pause.
   * **`Ctrl+Alt+N`**: Next track.
   * **`Ctrl+Alt+B`**: Previous track ("back").
   * **`Ctrl+Alt+M`**: Switch music source (System ↔ Local).
-  * Change the letters via the `HOTKEY_*` constants in `Config.hpp`. If another app already owns a combo, a warning is printed and that hotkey is skipped.
+  * Change or disable the letters in the `[hotkeys]` section of `settings.ini`. If another app already owns a combo, a warning is printed and that hotkey is skipped.
 * **Keyboard Hotkeys** (when Totoro's window is focused):
   * **`Space`**: Play / Pause.
   * **`→` / `←`**: Next / Previous track.
   * **`M`**: Switch music source (System ↔ Local).
   * **`R`**: Toggle manual rain state on/off.
-  * **`T`**: Manual weather debug: Decrement temperature by `-10°F`.
-  * **`Y`**: Manual weather debug: Increment temperature by `+10°F`.
+  * **`T`** / **`Y`**: Weather debug: lower / raise the temperature by 10°.
   * **`ESC`**: Exit application.
+* **`Alt+F4`** on the Catbus hides it (bring it back from the tray menu); on Totoro it quits.
 
 ---
 
-## Configuration (`Config.hpp`)
+## Settings (`settings.ini`)
+
+User settings live in **`%APPDATA%\DesktopTotoro\settings.ini`**, created with defaults on first run. Open it from the tray menu (**Edit settings...**). Changes apply within a second of saving, with no restart. Invalid values are ignored (a warning is printed) and the default is kept.
+
+| Section | Key | Default | Meaning |
+|---|---|---|---|
+| `[weather]` | `city` | `Austin,US` | OpenWeatherMap query: `City,CountryCode` (spaces are fine) |
+| | `display_city` | `Austin, TX` | Label in the marquee; empty = same as `city` |
+| | `api_key` | *(empty)* | OpenWeatherMap key; empty = use `weather_api_key.txt` / `OPENWEATHER_API_KEY` |
+| | `units` | `imperial` | `imperial` (°F) or `metric` (°C) |
+| | `update_minutes` | `15` | How often to fetch weather (minimum 5) |
+| `[music]` | `source` | `system` | `system` or `local` |
+| | `folder` | `assets/music` | Local player folder; absolute, or relative to the app folder |
+| | `audio_threshold` | `0.01` | Loudness that counts as "music playing" |
+| `[hotkeys]` | `play_pause`, `next`, `previous`, `toggle_source` | `P`, `N`, `B`, `M` | `Ctrl+Alt+<letter or digit>`, or `none` |
+| `[pomodoro]` | `focus_minutes`, `break_minutes` | `25`, `5` | Timer lengths |
+| `[windows]` | `show_totoro`, `show_catbus` | `true` | Window visibility (also set from the tray) |
+| | `totoro_position`, `catbus_position` | *(empty)* | `x, y`; saved automatically when you drag. Empty = default corner. A position on a disconnected monitor falls back to the default. |
 
 ### Weather API Key
 
-The key is **not** stored in source. Provide it in either of these ways (the environment variable wins):
+The key is **not** stored in source. Provide it in any of these ways (first match wins):
 
-1. Create `weather_api_key.txt` in the project root containing just the key (this file is gitignored), or
-2. Set the `OPENWEATHER_API_KEY` environment variable.
+1. `api_key` in `settings.ini`,
+2. the `OPENWEATHER_API_KEY` environment variable, or
+3. a `weather_api_key.txt` file next to `main.exe` containing just the key (gitignored).
 
-If neither is present, live weather is disabled and the debug hotkeys still work.
+If none is present, live weather is disabled and the debug hotkeys still work.
 
-### Other Settings
+### Build-time Constants (`Config.hpp`)
 
-Customize default parameters inside `Config.hpp`:
-
-```cpp
-namespace Config {
-    // OpenWeatherMap Configuration
-    const std::string CITY_NAME         = "Austin,US";      
-    const std::string DISPLAY_CITY_NAME = "Austin, TX";    
-    constexpr int WEATHER_UPDATE_INTERVAL_SEC = 900; // Polls every 15 mins
-
-    // Sprite & Window Settings
-    constexpr float FRAME_TIME_SEC      = 5.0f;  
-    constexpr float SCALE_FACTOR        = 0.5f;  
-    const sf::Color CHROMA_KEY          = sf::Color(255, 0, 255); // Magenta
-}
-```
+Things that only change with the artwork stay in `Config.hpp`: asset paths, sprite-sheet grid (`GRID_COLS`/`GRID_ROWS`), animation timing, `SCALE_FACTOR`, frame rates, and the `CHROMA_KEY` transparency color.
 
 ---
 
 ## Troubleshooting
 
-1. **Undefined Reference Linker Errors**: Ensure `*.cpp` is specified in your build command so `Utils.cpp` and `DesktopCompanion.cpp` are compiled alongside `main.cpp`.
+1. **Undefined Reference Linker Errors**: Ensure `*.cpp` is specified in your build command so every source file is compiled alongside `main.cpp`.
 2. **"sfml-*.dll was not found" (`0xC0000135`)**: `main.exe` was built the old dynamic way. Rebuild with the VS Code task (or the command above); the static build has no SFML DLL dependency. Check with `objdump -p main.exe | grep "DLL Name"`: no `sfml-` entries should appear.
 3. **`SFML/Graphics.hpp: No such file or directory`**: SFML isn't at `D:\Libraries\SFML-3.1.0`, or `.vscode/tasks.json` points somewhere else. See [SFML Setup](#sfml-setup-kept-outside-the-repo).
-4. **Weather Temperature Stuck at 82°F**: Check that `weather_api_key.txt` exists next to `main.exe`'s working directory (the console prints `[Info] No OpenWeatherMap API key found` otherwise). Newly generated OpenWeatherMap API keys take up to 30–60 minutes to activate on their servers. Verify that `Config::CITY_NAME` uses no unencoded spaces (e.g., `"Austin,US"`).
+4. **Weather Temperature Stuck at 82°F**: Check that an API key is available (see [Weather API Key](#weather-api-key)); the console prints `[Info] No OpenWeatherMap API key or city set` otherwise. Newly generated OpenWeatherMap API keys take up to 30–60 minutes to activate on their servers. Check `city` in `settings.ini` (e.g. `London,GB`).
+5. **Nothing happens when launching**: Another copy is already running. Look for its tray icon (check the **^** overflow area).
+6. **Totoro is off-screen or lost**: Use **Reset window positions** in the tray menu, or clear `totoro_position` in `settings.ini`.
